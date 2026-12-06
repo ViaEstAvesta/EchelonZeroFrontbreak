@@ -1,0 +1,6 @@
+{
+  "name": "Островной Плацдарм",
+  "description": "Тактическая 2D стратегия на процедурном острове с системой укреплений, 22 видами войск, отрядами, построениями и коалицией ИИ-ботов.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
