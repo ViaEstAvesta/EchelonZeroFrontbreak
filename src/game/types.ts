@@ -12,7 +12,8 @@ export type FactionId =
   | 'bot_7'
   | 'bot_8'
   | 'bot_9'
-  | 'bot_10';
+  | 'bot_10'
+  | 'bot_11';
 export type Faction = FactionId; // alias for compatibility
 
 export type BattleMode = 'ffa' | 'team' | 'observer';
@@ -101,6 +102,7 @@ export interface PlayerConfig {
   startGold: number | null; // null = default (35)
   startEconLevel: EconLevel;
   startingUnits: StartingUnitsMap;
+  economySpeed?: EconomySpeedMultiplier;
 }
 
 export interface BotConfig {
@@ -111,12 +113,23 @@ export interface BotConfig {
   startGold?: number | null; // null/undefined = default per difficulty
   startEconLevel?: EconLevel;
   startingUnits?: StartingUnitsMap;
+  economySpeed?: EconomySpeedMultiplier;
+}
+
+export type BatchShortageMode = 'queue' | 'affordable' | 'cancel';
+
+export interface ProductionQueueBatch {
+  id: number;
+  specId: UnitId;
+  count: number;
 }
 
 export interface GameSettings {
   volume: number; // 0..100
   theme: UiTheme;
   showHotkeyHints?: boolean;
+  defaultAutoUpgradeHq?: boolean;
+  batchShortageMode?: BatchShortageMode;
 }
 
 export interface UnitSpec {
@@ -226,6 +239,8 @@ export interface Building {
   ruinFade?: number;
 }
 
+export type CombatStance = 'aggressive' | 'defensive' | 'hold';
+
 export type OrderType =
   | 'idle'
   | 'move'
@@ -233,6 +248,7 @@ export type OrderType =
   | 'attack_unit'
   | 'attack_building'
   | 'attack_hq'
+  | 'patrol'
   | 'board_unit'
   | 'garrison_building'
   | 'repair_unit'
@@ -244,6 +260,8 @@ export interface QueuedOrder {
   order: OrderType;
   targetPos: Vec2 | null;
   targetEntityId: string | null;
+  navPath?: Vec2[];
+  navGridVersion?: number;
 }
 
 export interface Unit {
@@ -262,6 +280,23 @@ export interface Unit {
   targetPos: Vec2 | null;
   targetEntityId: string | null;
   orderQueue?: QueuedOrder[];
+  navPath?: Vec2[];
+  navGoalPos?: Vec2 | null;
+  navGridVersion?: number;
+  navRecalcCooldown?: number;
+  stance?: CombatStance;
+  patrolRoute?: Vec2[];
+  patrolIndex?: number;
+  patrolDir?: 1 | -1;
+  alertEntityId?: string | null;
+  alertPos?: Vec2 | null;
+  alertTimer?: number;
+  alertSourceKind?: 'damage' | 'spotted';
+  anchorPos?: Vec2 | null;
+  anchorAngle?: number | null;
+  anchorHoldDelay?: number;
+  anchorStuckTime?: number;
+  anchorTotalWait?: number;
   boardedInId: string | null;
   passengers: string[];
   squadId: number | null;
@@ -433,6 +468,57 @@ export interface HudNoticeItem {
   tone: HudNoticeTone;
   ttl: number;
   maxTtl: number;
+  accentColor?: string;
+  senderName?: string;
+  senderTeam?: TeamId;
+}
+
+export type ChatEntryCategory = 'radio' | 'alert' | 'combat' | 'system';
+
+export interface ChatHistoryEntry {
+  id: number;
+  text: string;
+  tone: HudNoticeTone;
+  category: ChatEntryCategory;
+  elapsedSec: number;
+  senderName?: string;
+  senderFaction?: FactionId;
+  senderTeam?: TeamId;
+  accentColor?: string;
+}
+
+export type TacticalPingKind = 'attack' | 'defend' | 'rally';
+
+export interface TacticalAreaRect {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export type HqRallyMode = 'all' | 'infantry' | 'vehicle' | 'air';
+export type HqRallyPoints = Record<HqRallyMode, Vec2[]>;
+
+export interface TacticalPing {
+  id: number;
+  kind: TacticalPingKind;
+  x: number;
+  y: number;
+  ttl: number;
+  maxTtl: number;
+  senderFaction?: FactionId;
+  senderColor?: string;
+  senderName?: string;
+  targetFaction?: FactionId | null;
+  targetEntityId?: string | null;
+  targetKind?: 'unit' | 'building' | 'hq' | null;
+  areaRect?: TacticalAreaRect | null;
+}
+
+export interface PingFeedback {
+  kind: TacticalPingKind;
+  active: boolean;
+  nonce: number;
 }
 
 export interface DockFeedback {
@@ -441,12 +527,29 @@ export interface DockFeedback {
   slotIdx: number;
   kind: 'buy' | 'no_gold';
   count?: number;
+  queuedCount?: number;
   isBatch?: boolean;
   nonce: number;
 }
 
 export interface HqFeedback {
   kind: 'select' | 'focus';
+  nonce: number;
+}
+
+export interface HotkeyHintsFeedback {
+  enabled: boolean;
+  nonce: number;
+}
+
+export interface AutoUpgradeFeedback {
+  enabled: boolean;
+  reason: 'toggle' | 'maxed';
+  nonce: number;
+}
+
+export interface PatrolFeedback {
+  active: boolean;
   nonce: number;
 }
 
@@ -467,6 +570,7 @@ export interface HudSnapshot {
   difficulty: Difficulty;
   useCustomBots: boolean;
   economySpeed: EconomySpeedMultiplier;
+  playerEconomySpeed: EconomySpeedMultiplier;
   fogOfWar: boolean;
   playerColor: string;
   playerConfig: PlayerConfig;
@@ -488,9 +592,13 @@ export interface HudSnapshot {
   playerHqHp: number;
   playerHqMaxHp: number;
   playerHqDestroyed: boolean;
+  playerHqUnderAttack: boolean;
+  playerHqOffscreenAlertNonce: number;
   selectedUnitIds: string[];
   selectedBuildingId: string | null;
   selectedHqFaction: FactionId | null;
+  hqRallyMode: HqRallyMode;
+  playerRallyPoints: HqRallyPoints;
   selectedSummary: {
     kind?: 'unit' | 'group' | 'building' | 'hq';
     title: string;
@@ -514,17 +622,35 @@ export interface HudSnapshot {
     onPlateau?: boolean;
     canUnload?: boolean;
     econLevel?: number;
+    stance?: CombatStance | 'mixed';
+    isPatrolling?: boolean;
+    patrolWaypointsCount?: number;
   } | null;
   squadCounts: Record<number, number>;
   lastSquadFeedback: SquadFeedback | null;
   lastDockFeedback: DockFeedback | null;
   lastHqFeedback: HqFeedback | null;
+  lastHotkeyHintsFeedback: HotkeyHintsFeedback | null;
+  lastAutoUpgradeFeedback: AutoUpgradeFeedback | null;
+  lastPatrolFeedback: PatrolFeedback | null;
+  lastPingFeedback: PingFeedback | null;
   activeFormation: FormationType;
   formationSpacing: number;
   buildMode: BuildingType | null;
+  patrolMode: boolean;
+  patrolDraftCount: number;
+  canPingAllies: boolean;
+  pingMode: TacticalPingKind | null;
+  activePing: TacticalPing | null;
   dockTab: DockTab;
   dockPage: number;
   showHotkeyHints: boolean;
+  autoUpgradeHq: boolean;
+  defaultAutoUpgradeHq: boolean;
+  batchShortageMode: BatchShortageMode;
+  productionQueue: ProductionQueueBatch[];
+  goldExact: number;
+  unitAutoSquad: Partial<Record<UnitId, number>>;
   gameSpeed: number;
   volume: number;
   muted: boolean;
@@ -535,4 +661,5 @@ export interface HudSnapshot {
   spectatingAfterDefeat: boolean;
   noticeText: string | null;
   notices: HudNoticeItem[];
+  chatHistory: ChatHistoryEntry[];
 }

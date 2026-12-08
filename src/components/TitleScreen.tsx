@@ -55,10 +55,12 @@ import {
 } from '../game/catalog';
 import { hasAtLeastTwoTeams } from '../game/combat';
 import {
+  BatchShortageMode,
   BattleMode,
   BotConfig,
   CoverDensity,
   Difficulty,
+  EconLevel,
   EconomySpeedMultiplier,
   IslandShape,
   MapSizeLevel,
@@ -112,6 +114,8 @@ interface TitleScreenProps {
   theme: UiTheme;
   volume: number;
   muted: boolean;
+  defaultAutoUpgradeHq: boolean;
+  batchShortageMode: BatchShortageMode;
   onChangeDifficulty: (d: Difficulty) => void;
   onChangeBattleMode: (mode: BattleMode) => void;
   onChangeObserverFormat: (fmt: ObserverBattleFormat) => void;
@@ -126,7 +130,10 @@ interface TitleScreenProps {
   onToggleCustomBots: (enabled: boolean) => void;
   onChangeBotConfig: (index: number, patch: Partial<BotConfig>) => void;
   onChangeEconomySpeed: (speed: EconomySpeedMultiplier) => void;
+  onSetEconomySpeedForTeam: (team: TeamId, speed: EconomySpeedMultiplier) => void;
   onChangeFogOfWar: (enabled: boolean) => void;
+  onSetStartEconLevelForAll: (level: EconLevel) => void;
+  onSetStartEconLevelForTeam: (team: TeamId, level: EconLevel) => void;
   onSetStartingUnitsForAll: (units: StartingUnitsMap) => void;
   onSetStartingUnitsForTeam: (team: TeamId, units: StartingUnitsMap) => void;
   onResetAdvancedSettings: () => void;
@@ -134,6 +141,8 @@ interface TitleScreenProps {
   onChangeVolume: (v: number) => void;
   onToggleMute: () => void;
   onChangeTheme: (t: UiTheme) => void;
+  onChangeDefaultAutoUpgradeHq: (enabled: boolean) => void;
+  onChangeBatchShortageMode: (mode: BatchShortageMode) => void;
   onExitToSplash: () => void;
   onStart: () => void;
   onActiveViewChange?: (view: MenuView, inSkirmishFlow: boolean) => void;
@@ -693,6 +702,8 @@ export function TitleScreen({
   theme,
   volume,
   muted,
+  defaultAutoUpgradeHq,
+  batchShortageMode,
   onChangeDifficulty,
   onChangeBattleMode,
   onChangeObserverFormat,
@@ -707,7 +718,10 @@ export function TitleScreen({
   onToggleCustomBots: _onToggleCustomBots,
   onChangeBotConfig,
   onChangeEconomySpeed,
+  onSetEconomySpeedForTeam,
   onChangeFogOfWar,
+  onSetStartEconLevelForAll,
+  onSetStartEconLevelForTeam,
   onSetStartingUnitsForAll,
   onSetStartingUnitsForTeam,
   onResetAdvancedSettings,
@@ -715,6 +729,8 @@ export function TitleScreen({
   onChangeVolume,
   onToggleMute,
   onChangeTheme,
+  onChangeDefaultAutoUpgradeHq,
+  onChangeBatchShortageMode,
   onExitToSplash,
   onStart,
   onActiveViewChange,
@@ -2895,7 +2911,11 @@ export function TitleScreen({
                                       style={{
                                         color: active ? '#FFFFFF' : palette.textPrimary,
                                       }}
-                                      className={`group relative overflow-hidden w-full py-2 px-2 rounded-lg font-mono-tabular text-sm font-bold transition-[color,transform,opacity] duration-320 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                                      className={`group relative overflow-hidden w-full py-2 rounded-lg font-mono-tabular font-bold transition-[color,transform,opacity] duration-320 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                                        botCounts.length >= 10
+                                          ? 'px-0.5 sm:px-1 text-xs sm:text-sm'
+                                          : 'px-2 text-sm'
+                                      } ${
                                         isDisabled
                                           ? 'opacity-35 cursor-not-allowed'
                                           : 'cursor-pointer hover:-translate-y-[1px] active:scale-[0.97]'
@@ -3067,7 +3087,10 @@ export function TitleScreen({
                   onChangePlayerConfig={onChangePlayerConfig}
                   onChangeBotConfig={onChangeBotConfig}
                   onChangeEconomySpeed={onChangeEconomySpeed}
+                  onSetEconomySpeedForTeam={onSetEconomySpeedForTeam}
                   onChangeFogOfWar={onChangeFogOfWar}
+                  onSetStartEconLevelForAll={onSetStartEconLevelForAll}
+                  onSetStartEconLevelForTeam={onSetStartEconLevelForTeam}
                   onSetStartingUnitsForAll={onSetStartingUnitsForAll}
                   onSetStartingUnitsForTeam={onSetStartingUnitsForTeam}
                   onOpenModifiers={() => openSubmenu('modifiers')}
@@ -3090,9 +3113,13 @@ export function TitleScreen({
                     muted={muted}
                     theme={theme}
                     playerColor={playerColor}
+                    defaultAutoUpgradeHq={defaultAutoUpgradeHq}
+                    batchShortageMode={batchShortageMode}
                     onChangeVolume={onChangeVolume}
                     onToggleMute={onToggleMute}
                     onChangeTheme={onChangeTheme}
+                    onChangeDefaultAutoUpgradeHq={onChangeDefaultAutoUpgradeHq}
+                    onChangeBatchShortageMode={onChangeBatchShortageMode}
                   />
                   <div
                     className="pt-2 border-t flex items-center justify-between text-[11px]"

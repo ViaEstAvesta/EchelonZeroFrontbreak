@@ -81,6 +81,53 @@ class SoundEngine {
     osc.stop(now + 0.085);
   }
 
+  public playPing(kind: 'attack' | 'defend' | 'rally' = 'rally') {
+    const ctx = this.ensureContext();
+    const vol = this.gainScale;
+    if (!ctx || vol <= 0) return;
+    const now = ctx.currentTime;
+    const notes =
+      kind === 'attack'
+        ? [740, 988]
+        : kind === 'defend'
+          ? [587, 784]
+          : [523, 659];
+
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.055);
+      gain.gain.setValueAtTime(0.085 * vol, now + idx * 0.055);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.055 + 0.12);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.055);
+      osc.stop(now + idx * 0.055 + 0.13);
+    });
+  }
+
+  public playHqAlert() {
+    const ctx = this.ensureContext();
+    const vol = this.gainScale;
+    if (!ctx || vol <= 0) return;
+    const now = ctx.currentTime;
+    // Double tactical alert chime matching the double red triangle flash
+    [0, 0.17].forEach((offset) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(640, now + offset);
+      osc.frequency.exponentialRampToValueAtTime(480, now + offset + 0.11);
+      gain.gain.setValueAtTime(0.095 * vol, now + offset);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.125);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + offset);
+      osc.stop(now + offset + 0.13);
+    });
+  }
+
   public playBuild() {
     const ctx = this.ensureContext();
     const vol = this.gainScale;

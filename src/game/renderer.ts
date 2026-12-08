@@ -9,7 +9,23 @@ import {
 import { canPlaceBuilding, computeFormationPositions, getCurrentFormationBaseAngle } from './combat';
 import { GameEngine } from './engine';
 import { distance, isPointOnIsland } from './mapGen';
-import { Building, Headquarter, MapData, Obstacle, TeamId, UiTheme, Unit, Vec2 } from './types';
+import {
+  collectHostileTargetsInArea,
+  HQ_RALLY_MODES,
+  normalizeAttackAreaRect,
+} from './tacticalCommands';
+import { TACTICAL_PING_COLORS, TACTICAL_PING_LABELS } from './teamComms';
+import {
+  Building,
+  Headquarter,
+  MapData,
+  Obstacle,
+  TacticalPing,
+  TeamId,
+  UiTheme,
+  Unit,
+  Vec2,
+} from './types';
 
 interface RenderTeamMeta {
   team: TeamId;
@@ -208,10 +224,8 @@ export function renderGameCanvas(
   ctx.fillStyle = palette.ocean;
   ctx.fillRect(0, 0, width, height);
 
-  // Camera shake offset
-  const shakeMag = engine.shakeTrauma * engine.shakeTrauma * 14;
-  const shakeX = shakeMag > 0.1 ? (Math.random() - 0.5) * 2 * shakeMag : 0;
-  const shakeY = shakeMag > 0.1 ? (Math.random() - 0.5) * 2 * shakeMag : 0;
+  // Camera shake offset (zeroed cleanly when paused without losing remaining trauma)
+  const { x: shakeX, y: shakeY } = engine.getCameraShakeOffset();
 
   // World transform
   ctx.save();
@@ -425,6 +439,25 @@ export function renderGameCanvas(
     engine.selectedUnitIds.size > 0
   ) {
     ctx.save();
+    const patrolAccent = palette.isDark ? '#22D3EE' : '#0891B2';
+    const orderColor = (ord: string, queued: boolean) =>
+      ord === 'attack_unit' || ord === 'attack_building' || ord === 'attack_hq' || ord === 'attack_move'
+        ? '#EF4444'
+        : ord === 'patrol'
+          ? patrolAccent
+          : ord === 'repair_unit' ||
+              ord === 'repair_building' ||
+              ord === 'repair_hq' ||
+              ord === 'board_unit' ||
+              ord === 'garrison_building' ||
+              ord === 'dock_depot'
+            ? '#10B981'
+            : queued
+              ? '#E5B55C'
+              : engine.playerColor;
+
+    const drawnPatrolKeys = new Set<string>();
+
     for (const u of engine.units) {
       if (
         u.faction !== 'player' ||
@@ -434,68 +467,109 @@ export function renderGameCanvas(
       ) {
         continue;
       }
-      const hasActiveGoal = u.order !== 'idle' && u.targetPos !== null;
-      const queue = u.orderQueue ?? [];
-      if (!hasActiveGoal && queue.length === 0) continue;
 
-      const orderColor = (ord: string) =>
-        ord === 'attack_unit' || ord === 'attack_building' || ord === 'attack_hq' || ord === 'attack_move'
-          ? '#EF4444'
-          : ord === 'repair_unit' || ord === 'repair_building' || ord === 'repair_hq' || ord === 'board_unit' || ord === 'garrison_building' || ord === 'dock_depot'
-            ? '#10B981'
-            : engine.playerColor;
+      if (u.order === 'patrol' && u.patrolRoute && u.patrolRoute.length >= 2) {
+        const route = u.patrolRoute;
+        const routeKey = route
+          .map((pt) => `${Math.round(pt.x)}:${Math.round(pt.y)}`)
+          .join('|');
+        if (!drawnPatrolKeys.has(routeKey)) {
+          drawnPatrolKeys.add(routeKey);
+          drawPatrolCircuit(ctx, route, patrolAccent, palette.isDark, timeSec);
+        }
+      }
+
+      const active = engine.getUnitActiveRenderPath(u);
+      const queue = u.orderQueue ?? [];
+      if (!active.endpoint && queue.length === 0) continue;
+
+      const legs: {
+        startX: number;
+        startY: number;
+        points: Vec2[];
+        endpoint: Vec2;
+        color: string;
+        queued: boolean;
+        skipEndpointDiamond?: boolean;
+      }[] = [];
 
       let prevX = u.x;
       let prevY = u.y;
-      const nodes: { x: number; y: number; color: string; queued: boolean }[] = [];
-      if (hasActiveGoal && u.targetPos) {
-        nodes.push({
-          x: u.targetPos.x,
-          y: u.targetPos.y,
-          color: orderColor(u.order),
+      if (active.endpoint && active.points.length > 0) {
+        legs.push({
+          startX: prevX,
+          startY: prevY,
+          points: active.points,
+          endpoint: active.endpoint,
+          color: orderColor(u.order, false),
           queued: false,
+          skipEndpointDiamond: u.order === 'patrol',
         });
-      }
-      for (const q of queue) {
-        if (!q.targetPos) continue;
-        nodes.push({
-          x: q.targetPos.x,
-          y: q.targetPos.y,
-          color: q.order === 'move' ? '#E5B55C' : orderColor(q.order),
-          queued: true,
-        });
+        prevX = active.endpoint.x;
+        prevY = active.endpoint.y;
       }
 
-      for (let i = 0; i < nodes.length; i++) {
-        const node = nodes[i];
+      for (const q of queue) {
+        const leg = engine.getQueuedLegRenderPath(prevX, prevY, q, u.specId);
+        if (!leg.endpoint || leg.points.length === 0) continue;
+        legs.push({
+          startX: prevX,
+          startY: prevY,
+          points: leg.points,
+          endpoint: leg.endpoint,
+          color: orderColor(q.order, true),
+          queued: true,
+        });
+        prevX = leg.endpoint.x;
+        prevY = leg.endpoint.y;
+      }
+
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      for (let i = 0; i < legs.length; i++) {
+        const leg = legs[i];
         ctx.beginPath();
-        ctx.moveTo(prevX, prevY);
-        ctx.lineTo(node.x, node.y);
-        ctx.strokeStyle = node.color;
-        ctx.globalAlpha = node.queued ? 0.68 : 0.48;
-        ctx.lineWidth = node.queued ? 1.8 : 1.5;
+        ctx.moveTo(leg.startX, leg.startY);
+        for (const pt of leg.points) {
+          ctx.lineTo(pt.x, pt.y);
+        }
+        ctx.strokeStyle = leg.color;
+        ctx.globalAlpha = leg.queued ? 0.68 : 0.56;
+        ctx.lineWidth = leg.queued ? 1.8 : 1.65;
         ctx.setLineDash([6, 5]);
         ctx.lineDashOffset = -timeSec * 20;
         ctx.stroke();
 
-        // Waypoint node diamond / dot
+        // Subtle turning corner dots along detours
         ctx.setLineDash([]);
-        ctx.globalAlpha = node.queued ? 0.92 : 0.72;
-        ctx.fillStyle = node.color;
-        ctx.strokeStyle = '#111419';
-        ctx.lineWidth = 1.2;
-        const r = i === nodes.length - 1 ? 4.4 : 3.4;
-        ctx.beginPath();
-        ctx.moveTo(node.x, node.y - r);
-        ctx.lineTo(node.x + r, node.y);
-        ctx.lineTo(node.x, node.y + r);
-        ctx.lineTo(node.x - r, node.y);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
+        if (leg.points.length > 1) {
+          ctx.globalAlpha = leg.queued ? 0.58 : 0.46;
+          ctx.fillStyle = leg.color;
+          for (let k = 0; k < leg.points.length - 1; k++) {
+            const corner = leg.points[k];
+            if (distance(corner.x, corner.y, leg.endpoint.x, leg.endpoint.y) <= 8) continue;
+            ctx.beginPath();
+            ctx.arc(corner.x, corner.y, 2.2, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
 
-        prevX = node.x;
-        prevY = node.y;
+        if (!leg.skipEndpointDiamond) {
+          // Waypoint node diamond on destination / live target
+          ctx.globalAlpha = leg.queued ? 0.92 : 0.78;
+          ctx.fillStyle = leg.color;
+          ctx.strokeStyle = '#111419';
+          ctx.lineWidth = 1.2;
+          const r = i === legs.length - 1 ? 4.4 : 3.4;
+          ctx.beginPath();
+          ctx.moveTo(leg.endpoint.x, leg.endpoint.y - r);
+          ctx.lineTo(leg.endpoint.x + r, leg.endpoint.y);
+          ctx.lineTo(leg.endpoint.x, leg.endpoint.y + r);
+          ctx.lineTo(leg.endpoint.x - r, leg.endpoint.y);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
       }
     }
     ctx.restore();
@@ -703,6 +777,133 @@ export function renderGameCanvas(
     }
   }
 
+  // 12.1 Player HQ Rally Points & Routes (visible while Player HQ is selected)
+  if (
+    engine.phase === 'playing' &&
+    !engine.isSpectatingMatch() &&
+    engine.selectedHqFaction === 'player'
+  ) {
+    const playerHq = engine.getHq('player');
+    if (playerHq && !playerHq.destroyed) {
+      const hqPos = engine.getDisplayHqPosition(playerHq);
+      drawPlayerHqRallyOverlay(
+        ctx,
+        hqPos,
+        engine.playerRallyPoints,
+        engine.hqRallyMode,
+        palette.isDark,
+        timeSec
+      );
+    }
+  }
+
+  // 12.2 Live Alt+RMB Tactical Strike / Allied Zone Drag Preview
+  if (
+    engine.phase === 'playing' &&
+    !engine.isSpectatingMatch() &&
+    engine.altAttackDrag
+  ) {
+    drawAltAttackAreaPreview(ctx, engine, palette.isDark, timeSec);
+  }
+
+  // 12.5 Active Patrol Draft Preview
+  if (
+    engine.phase === 'playing' &&
+    !engine.isSpectatingMatch() &&
+    engine.patrolMode &&
+    engine.selectedUnitIds.size > 0
+  ) {
+    const selected = engine.units.filter(
+      (u) => u.faction === 'player' && u.hp > 0 && !u.boardedInId && engine.selectedUnitIds.has(u.id)
+    );
+    if (selected.length > 0) {
+      const patrolAccent = palette.isDark ? '#22D3EE' : '#0891B2';
+      const draft = engine.patrolDraftPoints;
+      const centroid = {
+        x: selected.reduce((s, u) => s + u.x, 0) / selected.length,
+        y: selected.reduce((s, u) => s + u.y, 0) / selected.length,
+      };
+      const cursor = engine.mouseWorld;
+      const anchor = draft.length > 0 ? draft[draft.length - 1] : centroid;
+
+      ctx.save();
+      if (draft.length >= 2) {
+        drawPatrolCircuit(ctx, draft, patrolAccent, palette.isDark, timeSec);
+      } else if (draft.length === 1) {
+        drawPatrolPin(ctx, draft[0], '1', patrolAccent, palette.isDark, timeSec);
+      }
+
+      // Elastic segment to live cursor
+      ctx.beginPath();
+      ctx.moveTo(anchor.x, anchor.y);
+      ctx.lineTo(cursor.x, cursor.y);
+      ctx.strokeStyle = patrolAccent;
+      ctx.globalAlpha = 0.85;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 5]);
+      ctx.lineDashOffset = -timeSec * 24;
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Reticle at cursor
+      const pulseR = 11 + Math.sin(timeSec * 6) * 2;
+      ctx.beginPath();
+      ctx.arc(cursor.x, cursor.y, pulseR, 0, Math.PI * 2);
+      ctx.strokeStyle = patrolAccent;
+      ctx.globalAlpha = 0.72;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      drawPatrolPin(
+        ctx,
+        cursor,
+        String(draft.length + 1),
+        patrolAccent,
+        palette.isDark,
+        timeSec
+      );
+      ctx.restore();
+    }
+  }
+
+  // 12.6 Active Tactical Ping Marker & Ping Aim Reticle
+  if (engine.phase === 'playing' && engine.activePing) {
+    drawTacticalPingBeacon(ctx, engine.activePing, palette.isDark, timeSec);
+  }
+  if (
+    engine.phase === 'playing' &&
+    engine.pingMode &&
+    engine.hasLivingAlliedBots()
+  ) {
+    const pColor = TACTICAL_PING_COLORS[engine.pingMode];
+    const cursor = engine.mouseWorld;
+    const r = 14 + Math.sin(timeSec * 6.5) * 2.2;
+    ctx.save();
+    ctx.strokeStyle = pColor;
+    ctx.fillStyle = pColor;
+    ctx.globalAlpha = 0.88;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.arc(cursor.x, cursor.y, r, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(cursor.x - r - 5, cursor.y);
+    ctx.lineTo(cursor.x - r + 4, cursor.y);
+    ctx.moveTo(cursor.x + r - 4, cursor.y);
+    ctx.lineTo(cursor.x + r + 5, cursor.y);
+    ctx.moveTo(cursor.x, cursor.y - r - 5);
+    ctx.lineTo(cursor.x, cursor.y - r + 4);
+    ctx.moveTo(cursor.x, cursor.y + r - 4);
+    ctx.lineTo(cursor.x, cursor.y + r + 5);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(cursor.x, cursor.y, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
   ctx.restore(); // End world transform
 
   // 13. Screen-space Box Selection Rectangle
@@ -754,6 +955,488 @@ function drawPolygon(ctx: CanvasRenderingContext2D, pts: Vec2[], offsetX = 0, of
     ctx.lineTo(pts[i].x + offsetX, pts[i].y + offsetY);
   }
   ctx.closePath();
+}
+
+function drawPatrolPin(
+  ctx: CanvasRenderingContext2D,
+  pt: Vec2,
+  label: string,
+  accent: string,
+  isDark: boolean,
+  timeSec: number
+) {
+  const ringR = 10 + Math.sin(timeSec * 4.5) * 1.4;
+  ctx.save();
+  ctx.globalAlpha = 0.28;
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.arc(pt.x, pt.y, ringR, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.globalAlpha = 0.96;
+  ctx.fillStyle = isDark ? '#0F172A' : '#FFFFFF';
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 1.9;
+  ctx.beginPath();
+  ctx.arc(pt.x, pt.y, 7.6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = isDark ? '#E0F2FE' : '#0E7490';
+  ctx.font = '700 8.5px "JetBrains Mono", monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, pt.x, pt.y + 0.5);
+  ctx.restore();
+}
+
+function drawPatrolCircuit(
+  ctx: CanvasRenderingContext2D,
+  route: Vec2[],
+  accent: string,
+  isDark: boolean,
+  timeSec: number
+) {
+  if (route.length < 2) return;
+  ctx.save();
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  // Soft outer glow stroke
+  ctx.beginPath();
+  ctx.moveTo(route[0].x, route[0].y);
+  for (let i = 1; i < route.length; i++) {
+    ctx.lineTo(route[i].x, route[i].y);
+  }
+  ctx.strokeStyle = accent;
+  ctx.globalAlpha = 0.16;
+  ctx.lineWidth = 5;
+  ctx.stroke();
+
+  // Animated tactical dashed patrol line
+  ctx.beginPath();
+  ctx.moveTo(route[0].x, route[0].y);
+  for (let i = 1; i < route.length; i++) {
+    ctx.lineTo(route[i].x, route[i].y);
+  }
+  ctx.globalAlpha = 0.82;
+  ctx.lineWidth = 2;
+  ctx.setLineDash([7, 5]);
+  ctx.lineDashOffset = -timeSec * 22;
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Bidirectional chevrons on each segment
+  for (let i = 0; i < route.length - 1; i++) {
+    const a = route[i];
+    const b = route[i + 1];
+    const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+    if (segLen < 38) continue;
+    const ang = Math.atan2(b.y - a.y, b.x - a.x);
+    const mx = (a.x + b.x) * 0.5;
+    const my = (a.y + b.y) * 0.5;
+    const cos = Math.cos(ang);
+    const sin = Math.sin(ang);
+
+    const drawChevron = (cx: number, cy: number, dir: 1 | -1) => {
+      const tipX = cx + cos * 5.5 * dir;
+      const tipY = cy + sin * 5.5 * dir;
+      const leftX = cx - cos * 2.5 * dir - sin * 4;
+      const leftY = cy - sin * 2.5 * dir + cos * 4;
+      const rightX = cx - cos * 2.5 * dir + sin * 4;
+      const rightY = cy - sin * 2.5 * dir - cos * 4;
+      ctx.beginPath();
+      ctx.moveTo(leftX, leftY);
+      ctx.lineTo(tipX, tipY);
+      ctx.lineTo(rightX, rightY);
+      ctx.stroke();
+    };
+
+    ctx.strokeStyle = accent;
+    ctx.globalAlpha = 0.85;
+    ctx.lineWidth = 1.6;
+    drawChevron(mx + cos * 4, my + sin * 4, 1);
+    drawChevron(mx - cos * 4, my - sin * 4, -1);
+  }
+
+  // Numbered pins
+  for (let i = 0; i < route.length; i++) {
+    drawPatrolPin(ctx, route[i], String(i + 1), accent, isDark, timeSec);
+  }
+  ctx.restore();
+}
+
+function drawPlayerHqRallyOverlay(
+  ctx: CanvasRenderingContext2D,
+  hqPos: Vec2,
+  rallyPoints: GameEngine['playerRallyPoints'],
+  activeMode: GameEngine['hqRallyMode'],
+  isDark: boolean,
+  timeSec: number
+) {
+  ctx.save();
+  for (const meta of HQ_RALLY_MODES) {
+    const pts = rallyPoints[meta.id];
+    if (!pts || pts.length === 0) continue;
+    const isActive = activeMode === meta.id;
+
+    for (let i = 0; i < pts.length; i++) {
+      const pt = pts[i];
+      // Thin category-colored dashed route from HQ to spawn point
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(hqPos.x, hqPos.y);
+      ctx.lineTo(pt.x, pt.y);
+      ctx.strokeStyle = meta.color;
+      ctx.globalAlpha = isActive ? 0.86 : 0.5;
+      ctx.lineWidth = isActive ? 1.65 : 1.15;
+      ctx.setLineDash([7, 5]);
+      ctx.lineDashOffset = -timeSec * (isActive ? 20 : 12);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Subtle anchor halo
+      ctx.globalAlpha = isActive ? 0.42 : 0.22;
+      ctx.fillStyle = meta.color;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, isActive ? 13 + Math.sin(timeSec * 4.5) * 1.8 : 9, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Flag / Rally Pin
+      ctx.globalAlpha = isActive ? 0.98 : 0.82;
+      ctx.fillStyle = isDark ? 'rgba(11, 17, 29, 0.92)' : 'rgba(255, 255, 255, 0.94)';
+      ctx.strokeStyle = meta.color;
+      ctx.lineWidth = isActive ? 2 : 1.4;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Tiny flag silhouette inside pin
+      ctx.beginPath();
+      ctx.moveTo(pt.x - 2.4, pt.y + 4);
+      ctx.lineTo(pt.x - 2.4, pt.y - 4);
+      ctx.lineTo(pt.x + 3.6, pt.y - 1.8);
+      ctx.lineTo(pt.x - 2.4, pt.y + 0.6);
+      ctx.fillStyle = meta.color;
+      ctx.fill();
+
+      const tag = pts.length > 1 ? `${meta.shortTag} ${i + 1}` : meta.shortTag;
+      ctx.font = '700 9.5px "JetBrains Mono", monospace';
+      const tw = ctx.measureText(tag).width + 10;
+      const th = 14;
+      const tx = pt.x - tw / 2;
+      const ty = pt.y + 11;
+      ctx.fillStyle = isDark ? 'rgba(11, 17, 29, 0.92)' : 'rgba(255, 255, 255, 0.94)';
+      ctx.strokeStyle = meta.color;
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.roundRect(tx, ty, tw, th, 4);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = isDark ? '#F8FAFC' : '#0F172A';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(tag, pt.x, ty + th / 2 + 0.5);
+      ctx.restore();
+    }
+  }
+  ctx.restore();
+}
+
+function drawAltAttackAreaPreview(
+  ctx: CanvasRenderingContext2D,
+  engine: GameEngine,
+  isDark: boolean,
+  timeSec: number
+) {
+  const drag = engine.altAttackDrag;
+  if (!drag) return;
+  const area = normalizeAttackAreaRect(drag.startWorld, drag.currentWorld);
+
+  const selected = drag.hasSelectedUnits
+    ? engine.units.filter(
+        (u) =>
+          u.faction === 'player' && u.hp > 0 && !u.boardedInId && engine.selectedUnitIds.has(u.id)
+      )
+    : [];
+  const refPoint =
+    selected.length > 0
+      ? {
+          x: selected.reduce((s, u) => s + u.x, 0) / selected.length,
+          y: selected.reduce((s, u) => s + u.y, 0) / selected.length,
+        }
+      : area.center;
+  const targets = collectHostileTargetsInArea(
+    area,
+    refPoint,
+    engine.units,
+    engine.buildings,
+    engine.hqs,
+    (a, b) => engine.isHostile(a, b)
+  );
+
+  const accent = '#EF4444';
+  const secondary = '#F97316';
+  const rw = Math.max(24, area.rect.x2 - area.rect.x1);
+  const rh = Math.max(24, area.rect.y2 - area.rect.y1);
+  const rx = area.isPointTap ? area.center.x - area.tapRadius : area.rect.x1;
+  const ry = area.isPointTap ? area.center.y - area.tapRadius : area.rect.y1;
+
+  ctx.save();
+  if (area.isPointTap) {
+    ctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
+    ctx.beginPath();
+    ctx.arc(area.center.x, area.center.y, area.tapRadius, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([7, 4]);
+    ctx.lineDashOffset = -timeSec * 24;
+    ctx.stroke();
+    ctx.setLineDash([]);
+  } else {
+    ctx.fillStyle = 'rgba(239, 68, 68, 0.12)';
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([8, 5]);
+    ctx.lineDashOffset = -timeSec * 24;
+    ctx.beginPath();
+    ctx.roundRect(rx, ry, rw, rh, 10);
+    ctx.fill();
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Crisp corner brackets
+    const bLen = Math.min(14, Math.min(rw, rh) * 0.25);
+    ctx.strokeStyle = secondary;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(rx, ry + bLen);
+    ctx.lineTo(rx, ry);
+    ctx.lineTo(rx + bLen, ry);
+    ctx.moveTo(rx + rw - bLen, ry);
+    ctx.lineTo(rx + rw, ry);
+    ctx.lineTo(rx + rw, ry + bLen);
+    ctx.moveTo(rx, ry + rh - bLen);
+    ctx.lineTo(rx, ry + rh);
+    ctx.lineTo(rx + bLen, ry + rh);
+    ctx.moveTo(rx + rw - bLen, ry + rh);
+    ctx.lineTo(rx + rw, ry + rh);
+    ctx.lineTo(rx + rw, ry + rh - bLen);
+    ctx.stroke();
+  }
+
+  // Draw priority chain & numbered locks on targets inside the area
+  if (targets.length > 0) {
+    if (targets.length > 1) {
+      ctx.beginPath();
+      ctx.moveTo(targets[0].x, targets[0].y);
+      for (let i = 1; i < Math.min(10, targets.length); i++) {
+        ctx.lineTo(targets[i].x, targets[i].y);
+      }
+      ctx.strokeStyle = secondary;
+      ctx.globalAlpha = 0.58;
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([4, 4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
+    }
+
+    for (let i = 0; i < Math.min(12, targets.length); i++) {
+      const t = targets[i];
+      const r = t.kind === 'hq' ? 28 : t.kind === 'building' ? 20 : 13;
+      ctx.strokeStyle = i === 0 ? '#FBBF24' : accent;
+      ctx.lineWidth = i === 0 ? 2.2 : 1.5;
+      ctx.beginPath();
+      ctx.arc(t.x, t.y, r + Math.sin(timeSec * 6 + i) * 1.4, 0, Math.PI * 2);
+      ctx.stroke();
+
+      const badge = `#${i + 1}`;
+      ctx.font = '700 9px "JetBrains Mono", monospace';
+      const bw = ctx.measureText(badge).width + 6;
+      ctx.fillStyle = isDark ? 'rgba(11, 17, 29, 0.92)' : 'rgba(20, 22, 26, 0.9)';
+      ctx.beginPath();
+      ctx.roundRect(t.x - bw / 2, t.y - r - 15, bw, 13, 3);
+      ctx.fill();
+      ctx.fillStyle = i === 0 ? '#FDE68A' : '#FCA5A5';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(badge, t.x, t.y - r - 8.5);
+    }
+  }
+
+  const label = drag.hasSelectedUnits
+    ? targets.length > 0
+      ? `УДАР: ${targets.length} цел.`
+      : 'АТАКА СЕКТОРА'
+    : targets.length > 0
+      ? `ЦЕЛЬ СОЮЗНИКАМ (${targets.length})`
+      : 'ЗОНА АТАКИ СОЮЗНИКОВ';
+  ctx.font = '700 10px "Inter", system-ui, sans-serif';
+  const lw = ctx.measureText(label).width + 14;
+  const ly = (area.isPointTap ? area.center.y - area.tapRadius : ry) - 20;
+  ctx.fillStyle = isDark ? 'rgba(18, 12, 16, 0.94)' : 'rgba(20, 22, 26, 0.92)';
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.roundRect(area.center.x - lw / 2, ly, lw, 16, 4);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#FEF2F2';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, area.center.x, ly + 8.5);
+  ctx.restore();
+}
+
+function drawTacticalPingBeacon(
+  ctx: CanvasRenderingContext2D,
+  ping: TacticalPing,
+  isDark: boolean,
+  timeSec: number
+) {
+  const color = ping.senderColor ?? TACTICAL_PING_COLORS[ping.kind];
+  const label = ping.areaRect ? 'ЗОНА АТАКИ' : TACTICAL_PING_LABELS[ping.kind];
+  const fadeAlpha = Math.min(1, Math.max(0.2, ping.ttl / 2.2));
+  const ttlRatio = Math.max(0, Math.min(1, ping.ttl / Math.max(1, ping.maxTtl)));
+
+  ctx.save();
+
+  if (ping.areaRect) {
+    const rw = Math.max(24, ping.areaRect.x2 - ping.areaRect.x1);
+    const rh = Math.max(24, ping.areaRect.y2 - ping.areaRect.y1);
+    ctx.globalAlpha = 0.88 * fadeAlpha;
+    ctx.fillStyle = `${color}1A`;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.8;
+    ctx.setLineDash([8, 5]);
+    ctx.lineDashOffset = -timeSec * 18;
+    ctx.beginPath();
+    ctx.roundRect(ping.areaRect.x1, ping.areaRect.y1, rw, rh, 10);
+    ctx.fill();
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Dual staggered expanding pulse waves
+  for (let w = 0; w < 2; w++) {
+    const phase = (timeSec * 0.95 + w * 0.5) % 1;
+    const waveR = 14 + phase * 44;
+    ctx.beginPath();
+    ctx.arc(ping.x, ping.y, waveR, 0, Math.PI * 2);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.1 * (1 - phase * 0.65);
+    ctx.globalAlpha = (1 - phase) * 0.58 * fadeAlpha;
+    ctx.stroke();
+  }
+
+  // Soft core radial aura
+  const aura = ctx.createRadialGradient(ping.x, ping.y, 3, ping.x, ping.y, 30);
+  aura.addColorStop(0, `${color}48`);
+  aura.addColorStop(1, `${color}00`);
+  ctx.globalAlpha = fadeAlpha;
+  ctx.fillStyle = aura;
+  ctx.beginPath();
+  ctx.arc(ping.x, ping.y, 30, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Core plate + TTL countdown arc
+  ctx.globalAlpha = 0.95 * fadeAlpha;
+  ctx.fillStyle = isDark ? 'rgba(12, 18, 30, 0.92)' : 'rgba(255, 255, 255, 0.94)';
+  ctx.beginPath();
+  ctx.arc(ping.x, ping.y, 14, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = isDark ? 'rgba(255,255,255,0.14)' : 'rgba(15,23,42,0.14)';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.arc(ping.x, ping.y, 14, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2.6;
+  ctx.beginPath();
+  ctx.arc(ping.x, ping.y, 14, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * ttlRatio);
+  ctx.stroke();
+
+  // Tactical glyph inside core
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 1.9;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  if (ping.kind === 'attack') {
+    ctx.beginPath();
+    ctx.arc(ping.x, ping.y, 5.4, 0, Math.PI * 2);
+    ctx.moveTo(ping.x - 8.5, ping.y);
+    ctx.lineTo(ping.x - 3.2, ping.y);
+    ctx.moveTo(ping.x + 3.2, ping.y);
+    ctx.lineTo(ping.x + 8.5, ping.y);
+    ctx.moveTo(ping.x, ping.y - 8.5);
+    ctx.lineTo(ping.x, ping.y - 3.2);
+    ctx.moveTo(ping.x, ping.y + 3.2);
+    ctx.lineTo(ping.x, ping.y + 8.5);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(ping.x, ping.y, 1.7, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (ping.kind === 'defend') {
+    ctx.beginPath();
+    ctx.moveTo(ping.x, ping.y - 7.5);
+    ctx.lineTo(ping.x + 6.5, ping.y - 4.2);
+    ctx.lineTo(ping.x + 5.2, ping.y + 2.8);
+    ctx.lineTo(ping.x, ping.y + 7.5);
+    ctx.lineTo(ping.x - 5.2, ping.y + 2.8);
+    ctx.lineTo(ping.x - 6.5, ping.y - 4.2);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(ping.x, ping.y - 3.5);
+    ctx.lineTo(ping.x, ping.y + 3.5);
+    ctx.moveTo(ping.x - 3.5, ping.y);
+    ctx.lineTo(ping.x + 3.5, ping.y);
+    ctx.stroke();
+  } else {
+    // Rally flag/beacon
+    ctx.beginPath();
+    ctx.moveTo(ping.x - 4, ping.y + 6.5);
+    ctx.lineTo(ping.x - 4, ping.y - 7);
+    ctx.lineTo(ping.x + 6, ping.y - 3.5);
+    ctx.lineTo(ping.x - 4, ping.y + 0.5);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(ping.x - 4, ping.y - 7, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Crisp tactical label plate underneath
+  ctx.font = '700 10px "Inter", system-ui, sans-serif';
+  const textW = ctx.measureText(label).width;
+  const tagW = textW + 14;
+  const tagH = 16;
+  const tagX = ping.x - tagW / 2;
+  const tagY = ping.y + 18;
+
+  ctx.globalAlpha = 0.92 * fadeAlpha;
+  ctx.fillStyle = isDark ? 'rgba(11, 17, 29, 0.92)' : 'rgba(255, 255, 255, 0.94)';
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.roundRect(tagX, tagY, tagW, tagH, 4);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = isDark ? '#F8FAFC' : '#0F172A';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, ping.x, tagY + tagH / 2 + 0.5);
+
+  ctx.restore();
 }
 
 function drawOceanDetails(

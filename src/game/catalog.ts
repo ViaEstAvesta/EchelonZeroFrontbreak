@@ -59,13 +59,13 @@ export const MAP_SIZE_CONFIGS: Record<
   7: { label: 'Гигантская', width: 8400, height: 5620, rx: 3380, ry: 2210, obsScale: 4.2 },
 };
 
-export function getMaxBotsForMapSize(size: MapSizeLevel): number {
-  if (size <= 2) return 3;
-  if (size === 3) return 4;
-  if (size === 4) return 6;
-  if (size === 5) return 7;
-  if (size === 6) return 9;
-  return 11;
+export function getMaxBotsForMapSize(
+  size: MapSizeLevel,
+  battleMode: BattleMode = 'ffa'
+): number {
+  const base =
+    size <= 2 ? 3 : size === 3 ? 4 : size === 4 ? 6 : size === 5 ? 7 : size === 6 ? 9 : 11;
+  return battleMode === 'observer' ? base + 1 : base;
 }
 
 export const ISLAND_SHAPE_LABELS: Record<IslandShape, string> = {

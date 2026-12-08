@@ -1175,3 +1175,97 @@ export function reshuffleBotPositionsOnMap(
   return [playerPos, ...bestBots];
 }
 
+/**
+ * Appends additional well-separated HQ slots on an existing map while keeping all
+ * previously placed HQ positions completely unchanged (used when expanding slots across format changes).
+ */
+export function extendHqPositionsOnMap(
+  map: MapData,
+  targetTotalHqs: number,
+  salt = 0
+): Vec2[] {
+  const clampedTarget = Math.max(2, Math.min(12, Math.round(targetTotalHqs)));
+  const existing = map.hqPositions.map((p) => ({ x: p.x, y: p.y }));
+  if (existing.length >= clampedTarget) {
+    return existing;
+  }
+
+  const mixedSeed =
+    (map.seed ^ Math.imul(salt + 17, 0x9e3779b1) ^ Math.imul(clampedTarget + 5, 0x85ebca6b)) >>> 0;
+  const rng = createRng(mixedSeed || 4242);
+
+  const obsClearance = (x: number, y: number): boolean => {
+    for (const obs of map.obstacles) {
+      if (obs.type === 'rough') continue;
+      if (distance(x, y, obs.x, obs.y) < obs.radius + 54) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const fordClearance = (x: number, y: number): boolean => {
+    for (const bw of map.bridgeWaypoints ?? []) {
+      const d1 = pointToSegmentDist(x, y, bw.a.x, bw.a.y, bw.mid.x, bw.mid.y);
+      const d2 = pointToSegmentDist(x, y, bw.mid.x, bw.mid.y, bw.b.x, bw.b.y);
+      if (Math.min(d1, d2) < 92) return false;
+    }
+    return true;
+  };
+
+  const landList =
+    map.landPolygons && map.landPolygons.length > 0 ? map.landPolygons : [map.islandPolygon];
+  const coastClearance = map.sizeLevel === 1 ? 68 : map.sizeLevel === 2 ? 84 : 96;
+
+  const candidates: Vec2[] = [];
+  for (const poly of landList) {
+    if (poly.length < 3) continue;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const pt of poly) {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+    const perPolySamples = landList.length > 1 ? 220 : 900;
+    for (let s = 0; s < perPolySamples; s++) {
+      const cx = minX + rng() * Math.max(1, maxX - minX);
+      const cy = minY + rng() * Math.max(1, maxY - minY);
+      if (!isSpotSafeInsidePoly(cx, cy, poly, coastClearance)) continue;
+      if (!obsClearance(cx, cy)) continue;
+      if (!fordClearance(cx, cy)) continue;
+      candidates.push({ x: cx, y: cy });
+    }
+  }
+
+  while (existing.length < clampedTarget) {
+    if (candidates.length > 0) {
+      let bestCand = candidates[0];
+      let bestMinD = -1;
+      for (const cand of candidates) {
+        const d =
+          existing.length === 0
+            ? 9999
+            : Math.min(...existing.map((p) => distance(p.x, p.y, cand.x, cand.y)));
+        if (d > bestMinD) {
+          bestMinD = d;
+          bestCand = cand;
+        }
+      }
+      existing.push(bestCand);
+    } else {
+      const idx = existing.length;
+      const a = (idx / clampedTarget) * Math.PI * 2;
+      existing.push({
+        x: map.islandCenter.x + Math.cos(a) * map.islandRadiusX * 0.44,
+        y: map.islandCenter.y + Math.sin(a) * map.islandRadiusY * 0.44,
+      });
+    }
+  }
+
+  return existing;
+}
+

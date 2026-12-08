@@ -1,7 +1,7 @@
 import { useRef } from 'react';
-import { Volume2, VolumeX, Palette, X, Check } from 'lucide-react';
+import { Volume2, VolumeX, Palette, X, Check, ArrowUpCircle, Layers } from 'lucide-react';
 import { UI_THEMES } from '../game/catalog';
-import { UiTheme } from '../game/types';
+import { BatchShortageMode, UiTheme } from '../game/types';
 import { useModalPresence } from './GameModals';
 
 interface SettingsContentProps {
@@ -9,19 +9,49 @@ interface SettingsContentProps {
   muted: boolean;
   theme: UiTheme;
   playerColor: string;
+  defaultAutoUpgradeHq: boolean;
+  batchShortageMode: BatchShortageMode;
   onChangeVolume: (v: number) => void;
   onToggleMute: () => void;
   onChangeTheme: (t: UiTheme) => void;
+  onChangeDefaultAutoUpgradeHq: (enabled: boolean) => void;
+  onChangeBatchShortageMode: (mode: BatchShortageMode) => void;
 }
+
+const BATCH_SHORTAGE_OPTIONS: {
+  id: BatchShortageMode;
+  label: string;
+  hint: string;
+}[] = [
+  {
+    id: 'queue',
+    label: 'В очередь',
+    hint: 'Купить доступных и добрать до 5 в очередь',
+  },
+  {
+    id: 'affordable',
+    label: 'На сколько хватает',
+    hint: 'Нанять сразу доступных (без очереди)',
+  },
+  {
+    id: 'cancel',
+    label: 'Отменить',
+    hint: 'Отменить покупку, если не хватает на все 5',
+  },
+];
 
 export function SettingsContent({
   volume,
   muted,
   theme,
   playerColor,
+  defaultAutoUpgradeHq,
+  batchShortageMode,
   onChangeVolume,
   onToggleMute,
   onChangeTheme,
+  onChangeDefaultAutoUpgradeHq,
+  onChangeBatchShortageMode,
 }: SettingsContentProps) {
   const palette = UI_THEMES[theme];
   const themeOrder: UiTheme[] = ['light', 'dark', 'night', 'ocean'];
@@ -29,7 +59,7 @@ export function SettingsContent({
   const effectiveVolume = muted ? 0 : volume;
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-3.5">
       {/* Sound Volume & Presets */}
       <div
         className="rounded-xl p-3.5 border flex flex-col gap-3"
@@ -61,7 +91,10 @@ export function SettingsContent({
               </div>
             </div>
           </div>
-          <span className="font-mono-tabular text-sm font-bold px-2 py-1 rounded-md" style={{ backgroundColor: palette.panelBg }}>
+          <span
+            className="font-mono-tabular text-sm font-bold px-2 py-1 rounded-md"
+            style={{ backgroundColor: palette.panelBg }}
+          >
             {effectiveVolume}%
           </span>
         </div>
@@ -98,6 +131,119 @@ export function SettingsContent({
                 className="py-1 rounded-md border font-mono-tabular text-[11px] font-semibold transition-all cursor-pointer hover:opacity-90"
               >
                 {preset}%
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Auto-Upgrade HQ Default Toggle */}
+      <div
+        className="rounded-xl p-3 border flex items-center justify-between gap-3 transition-colors duration-300"
+        style={{
+          backgroundColor: palette.panelSubBg,
+          borderColor: defaultAutoUpgradeHq ? '#E5B55C' : palette.panelBorder,
+          boxShadow: defaultAutoUpgradeHq
+            ? '0 6px 16px rgba(201, 150, 59, 0.14)'
+            : undefined,
+        }}
+      >
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div
+            className="w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 transition-colors duration-300"
+            style={{
+              backgroundColor: defaultAutoUpgradeHq ? playerColor : palette.panelBg,
+              borderColor: defaultAutoUpgradeHq ? '#E5B55C' : palette.panelBorder,
+              color: defaultAutoUpgradeHq ? '#FFFFFF' : palette.textMuted,
+            }}
+          >
+            <ArrowUpCircle className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-xs font-bold leading-snug">
+              Автоулучшение штаба по умолчанию
+            </div>
+            <div className="text-[11px] leading-snug mt-0.5" style={{ color: palette.textMuted }}>
+              Включать во всех новых боях (клавиша M)
+            </div>
+          </div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={defaultAutoUpgradeHq}
+          data-testid="settings-auto-upgrade-toggle"
+          onClick={() => onChangeDefaultAutoUpgradeHq(!defaultAutoUpgradeHq)}
+          style={
+            defaultAutoUpgradeHq
+              ? {
+                  backgroundColor: playerColor,
+                  borderColor: '#E5B55C',
+                  color: '#FFFFFF',
+                  boxShadow: `0 4px 12px ${playerColor}44`,
+                }
+              : {
+                  backgroundColor: palette.panelBg,
+                  borderColor: palette.panelBorder,
+                  color: palette.textMuted,
+                }
+          }
+          className="px-3 py-1.5 rounded-lg border font-mono-tabular text-[11px] font-bold shrink-0 cursor-pointer transition-all duration-200 hover:brightness-105 active:scale-95"
+        >
+          {defaultAutoUpgradeHq ? 'ВКЛ' : 'ВЫКЛ'}
+        </button>
+      </div>
+
+      {/* Shift + Batch (×5) Shortage Behavior */}
+      <div
+        className="rounded-xl p-3 border flex flex-col gap-2"
+        style={{ backgroundColor: palette.panelSubBg, borderColor: palette.panelBorder }}
+      >
+        <div className="flex items-center gap-2 text-xs font-bold">
+          <div
+            className="w-7 h-7 rounded-lg border flex items-center justify-center shrink-0"
+            style={{
+              backgroundColor: palette.panelBg,
+              borderColor: palette.panelBorder,
+              color: playerColor,
+            }}
+          >
+            <Layers className="w-3.5 h-3.5" />
+          </div>
+          <div className="min-w-0">
+            <div className="leading-snug">Массовый наём (Shift ×5) при нехватке золота</div>
+            <div className="text-[10.5px] font-normal leading-snug" style={{ color: palette.textMuted }}>
+              {BATCH_SHORTAGE_OPTIONS.find((o) => o.id === batchShortageMode)?.hint}
+            </div>
+          </div>
+        </div>
+        <div className="grid grid-cols-3 gap-1.5">
+          {BATCH_SHORTAGE_OPTIONS.map((opt) => {
+            const active = batchShortageMode === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                data-testid={`settings-batch-shortage-${opt.id}`}
+                onClick={() => onChangeBatchShortageMode(opt.id)}
+                title={opt.hint}
+                style={
+                  active
+                    ? {
+                        backgroundColor: playerColor,
+                        borderColor: '#E5B55C',
+                        color: '#FFFFFF',
+                        boxShadow: `0 4px 12px ${playerColor}40`,
+                      }
+                    : {
+                        backgroundColor: palette.panelBg,
+                        borderColor: palette.panelBorder,
+                        color: palette.textPrimary,
+                      }
+                }
+                className="px-2 py-1.5 rounded-lg border text-[11px] font-semibold leading-tight text-center transition-all duration-200 cursor-pointer hover:brightness-105 active:scale-[0.97]"
+              >
+                {opt.label}
               </button>
             );
           })}
@@ -170,9 +316,13 @@ export function SettingsModal({
   muted,
   theme,
   playerColor,
+  defaultAutoUpgradeHq,
+  batchShortageMode,
   onChangeVolume,
   onToggleMute,
   onChangeTheme,
+  onChangeDefaultAutoUpgradeHq,
+  onChangeBatchShortageMode,
   onClose,
 }: SettingsModalProps) {
   const palette = UI_THEMES[theme];
@@ -207,7 +357,7 @@ export function SettingsModal({
           borderColor: palette.panelBorder,
           color: palette.textPrimary,
         }}
-        className={`w-full max-w-md border rounded-xl p-6 shadow-2xl flex flex-col gap-5 ${
+        className={`w-full max-w-md max-h-[92vh] overflow-y-auto menu-scroll-y border rounded-xl p-5 sm:p-6 shadow-2xl flex flex-col gap-4 ${
           closing ? 'modal-dialog-leave' : 'modal-dialog-enter'
         }`}
       >
@@ -220,7 +370,7 @@ export function SettingsModal({
               НАСТРОЙКИ
             </h2>
             <p className="text-xs mt-1" style={{ color: palette.textMuted }}>
-              Звук и оформление интерфейса
+              Звук, управление наймом и оформление
             </p>
           </div>
           <button
@@ -239,16 +389,20 @@ export function SettingsModal({
           muted={muted}
           theme={theme}
           playerColor={playerColor}
+          defaultAutoUpgradeHq={defaultAutoUpgradeHq}
+          batchShortageMode={batchShortageMode}
           onChangeVolume={onChangeVolume}
           onToggleMute={onToggleMute}
           onChangeTheme={onChangeTheme}
+          onChangeDefaultAutoUpgradeHq={onChangeDefaultAutoUpgradeHq}
+          onChangeBatchShortageMode={onChangeBatchShortageMode}
         />
 
         <button
           type="button"
           onClick={onClose}
           style={{ backgroundColor: playerColor }}
-          className="w-full py-2.5 px-4 rounded-lg text-white text-sm font-semibold cursor-pointer hover:brightness-110 active:scale-[0.98] transition-all"
+          className="w-full py-2.5 px-4 rounded-lg text-white text-sm font-semibold cursor-pointer hover:brightness-110 active:scale-[0.98] transition-all shrink-0"
         >
           Готово
         </button>

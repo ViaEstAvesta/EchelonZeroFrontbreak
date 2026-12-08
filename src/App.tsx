@@ -9,19 +9,23 @@ import { UI_THEMES } from './game/catalog';
 import { GameEngine } from './game/engine';
 import { renderGameCanvas } from './game/renderer';
 import {
+  BatchShortageMode,
   BattleMode,
   BotConfig,
   BuildingType,
   CoverDensity,
   Difficulty,
   DockTab,
+  EconLevel,
   EconomySpeedMultiplier,
   FormationType,
+  HqRallyMode,
   HudSnapshot,
   MapSizeLevel,
   ObserverBattleFormat,
   PlayerConfig,
   StartingUnitsMap,
+  TacticalPingKind,
   TeamId,
   TerrainTemplate,
   UiTheme,
@@ -74,6 +78,9 @@ export default function App() {
   const [sceneCurtainVisible, setSceneCurtainVisible] = useState(false);
   const sceneTransitionActiveRef = useRef(false);
   const sceneTransitionTimersRef = useRef<number[]>([]);
+  const [chatHistoryOpen, setChatHistoryOpen] = useState(false);
+  const chatHistoryOpenRef = useRef(chatHistoryOpen);
+  chatHistoryOpenRef.current = chatHistoryOpen;
 
   // Sync body background/text with active theme
   useEffect(() => {
@@ -177,6 +184,13 @@ export default function App() {
       KeyF: 'build',
     };
 
+    const rallyModeByKey: Record<string, HqRallyMode> = {
+      KeyF: 'all',
+      KeyQ: 'infantry',
+      KeyE: 'vehicle',
+      KeyR: 'air',
+    };
+
     const slotByKey: Record<string, number> = {
       KeyZ: 0,
       KeyX: 1,
@@ -206,6 +220,13 @@ export default function App() {
         }
       }
       return null;
+    };
+
+    let shiftTap = { active: false, code: '' as string, downAt: 0, dirtied: false };
+    const markShiftDirty = () => {
+      if (shiftTap.active) {
+        shiftTap.dirtied = true;
+      }
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -254,7 +275,12 @@ export default function App() {
           e.preventDefault();
         }
         if (eng.phase === 'playing' && !settingsOpenRef.current) {
-          if (e.code === 'Tab' || e.code === 'Space') {
+          if (
+            e.code === 'Tab' ||
+            e.code === 'Space' ||
+            e.code === 'AltLeft' ||
+            e.code === 'AltRight'
+          ) {
             e.preventDefault();
           }
         }
@@ -262,6 +288,8 @@ export default function App() {
 
       // Block combat hotkeys while Settings modal is open
       if (settingsOpenRef.current) {
+        shiftTap.active = false;
+        shiftTap.dirtied = true;
         if (e.code === 'Escape' && !e.repeat) {
           e.preventDefault();
           setSettingsOpen(false);
@@ -269,11 +297,52 @@ export default function App() {
         return;
       }
 
+      // Block combat hotkeys while Chat / Radio History modal is open
+      if (chatHistoryOpenRef.current) {
+        shiftTap.active = false;
+        shiftTap.dirtied = true;
+        if (
+          !e.repeat &&
+          (e.code === 'Escape' || e.code === 'Enter' || e.code === 'NumpadEnter')
+        ) {
+          e.preventDefault();
+          setChatHistoryOpen(false);
+        }
+        return;
+      }
+
+      const autosquadOpen =
+        typeof document !== 'undefined' &&
+        document.querySelector('[data-testid="autosquad-popover"][data-open="true"]') !== null;
+      if (autosquadOpen) {
+        markShiftDirty();
+        if (
+          e.code === 'Escape' ||
+          e.code === 'Backspace' ||
+          e.code === 'Delete' ||
+          /^Digit[0-9]$/.test(e.code) ||
+          /^Numpad[0-9]$/.test(e.code)
+        ) {
+          return;
+        }
+      }
+
       if (e.code === 'Escape' || e.code === 'KeyP') {
+        markShiftDirty();
         if (e.repeat) return;
         if (eng.phase === 'gameover' && e.code === 'Escape' && inspectingGameOverRef.current) {
           e.preventDefault();
           setInspectingGameOver(false);
+          return;
+        }
+        if (eng.pingMode) {
+          e.preventDefault();
+          eng.cancelPingMode();
+          return;
+        }
+        if (eng.patrolMode) {
+          e.preventDefault();
+          eng.cancelPatrolMode();
           return;
         }
         if (eng.buildMode) {
@@ -318,6 +387,22 @@ export default function App() {
         return;
       }
 
+      if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+        if (!e.repeat) {
+          const otherHeld = Array.from(eng.keysHeld).some(
+            (k) => k !== 'ShiftLeft' && k !== 'ShiftRight'
+          );
+          shiftTap = {
+            active: true,
+            code: e.code,
+            downAt: performance.now(),
+            dirtied: e.ctrlKey || e.metaKey || e.altKey || otherHeld,
+          };
+        }
+      } else {
+        markShiftDirty();
+      }
+
       eng.keysHeld.add(e.code);
 
       if (e.repeat) return;
@@ -334,11 +419,33 @@ export default function App() {
       } else if (e.code === 'KeyG') {
         e.preventDefault();
         eng.handleHqHotkey();
-      } else if (e.code === 'KeyM') {
-        soundEngine.setMuted(!soundEngine.muted);
-        eng.emitHud();
+      } else if (noCmdMod && e.code === 'KeyM') {
+        e.preventDefault();
+        eng.toggleAutoUpgradeHq();
+      } else if (noCmdMod && e.code === 'KeyH') {
+        e.preventDefault();
+        eng.toggleHotkeyHints();
+      } else if (noCmdMod && e.code === 'KeyT') {
+        e.preventDefault();
+        eng.togglePatrolMode();
+      } else if (e.code === 'Enter' || e.code === 'NumpadEnter') {
+        e.preventDefault();
+        if (eng.patrolMode && eng.patrolDraftPoints.length >= 2) {
+          eng.commitPatrolDraft();
+        } else {
+          setChatHistoryOpen(true);
+        }
       } else if (e.code === 'KeyU') {
         eng.unloadSelected();
+      } else if (
+        noCmdMod &&
+        !e.shiftKey &&
+        eng.selectedHqFaction === 'player' &&
+        !eng.isSpectatingMatch() &&
+        rallyModeByKey[e.code]
+      ) {
+        e.preventDefault();
+        eng.setHqRallyMode(rallyModeByKey[e.code]);
       } else if (noCmdMod && categoryByKey[e.code]) {
         e.preventDefault();
         eng.handleCategoryTab(categoryByKey[e.code], true);
@@ -366,10 +473,37 @@ export default function App() {
     const onKeyUp = (e: KeyboardEvent) => {
       eng.keysHeld.delete(e.code);
       bgDemo.keysHeld.delete(e.code);
+      if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+        const wasCleanShortTap =
+          shiftTap.active &&
+          !shiftTap.dirtied &&
+          shiftTap.code === e.code &&
+          performance.now() - shiftTap.downAt <= 450 &&
+          eng.phase === 'playing' &&
+          !settingsOpenRef.current &&
+          !eng.isSpectatingMatch();
+        shiftTap.active = false;
+        if (wasCleanShortTap) {
+          eng.stepDockPage(1);
+        }
+      }
+      if (
+        (e.code === 'ControlLeft' || e.code === 'ControlRight') &&
+        eng.phase === 'playing' &&
+        eng.patrolMode &&
+        eng.patrolDraftPoints.length >= 2 &&
+        !eng.keysHeld.has('ControlLeft') &&
+        !eng.keysHeld.has('ControlRight')
+      ) {
+        eng.commitPatrolDraft();
+      }
     };
 
     let lastSideMouseDownAt = 0;
     const onSideMouseAction = (e: MouseEvent) => {
+      if (e.type === 'mousedown') {
+        markShiftDirty();
+      }
       if (e.button !== 3 && e.button !== 4) return;
       if (eng.phase !== 'playing' && eng.phase !== 'paused') return;
       e.preventDefault();
@@ -389,16 +523,23 @@ export default function App() {
       }
     };
 
+    const onWindowWheelCapture = () => {
+      markShiftDirty();
+    };
+
     const onWindowMouseUp = () => {
       eng.handleObserverMouseUp();
       bgDemo.handleObserverMouseUp();
     };
 
     const clearInputs = () => {
+      shiftTap.active = false;
+      shiftTap.dirtied = true;
       eng.keysHeld.clear();
       eng.isPanning = false;
       eng.boxSelectStart = null;
       eng.formationDragStart = null;
+      eng.altAttackDrag = null;
       eng.handleObserverMouseUp();
       bgDemo.keysHeld.clear();
       bgDemo.handleObserverMouseUp();
@@ -409,6 +550,7 @@ export default function App() {
     window.addEventListener('mousedown', onSideMouseAction, true);
     window.addEventListener('mouseup', onSideMouseAction, true);
     window.addEventListener('auxclick', onSideMouseAction, true);
+    window.addEventListener('wheel', onWindowWheelCapture, true);
     window.addEventListener('mouseup', onWindowMouseUp);
     window.addEventListener('blur', clearInputs);
     document.addEventListener('visibilitychange', clearInputs);
@@ -422,6 +564,7 @@ export default function App() {
       window.removeEventListener('mousedown', onSideMouseAction, true);
       window.removeEventListener('mouseup', onSideMouseAction, true);
       window.removeEventListener('auxclick', onSideMouseAction, true);
+      window.removeEventListener('wheel', onWindowWheelCapture, true);
       window.removeEventListener('mouseup', onWindowMouseUp);
       window.removeEventListener('blur', clearInputs);
       document.removeEventListener('visibilitychange', clearInputs);
@@ -475,7 +618,16 @@ export default function App() {
     if (hud.phase !== 'gameover') {
       setInspectingGameOver(false);
     }
+    if (hud.phase !== 'playing') {
+      setChatHistoryOpen(false);
+    }
   }, [hud.phase]);
+
+  useEffect(() => {
+    if (settingsOpen) {
+      setChatHistoryOpen(false);
+    }
+  }, [settingsOpen]);
 
   useEffect(() => {
     return () => {
@@ -494,6 +646,7 @@ export default function App() {
     (document.activeElement as HTMLElement | null)?.blur?.();
     setInspectingGameOver(false);
     setSettingsOpen(false);
+    setChatHistoryOpen(false);
     setObserverMode(false);
     setCanvasBlink(false);
     previewActiveRef.current = false;
@@ -506,6 +659,7 @@ export default function App() {
   const handleReturnToMenuImmediate = () => {
     setInspectingGameOver(false);
     setSettingsOpen(false);
+    setChatHistoryOpen(false);
     setMenuView('main');
     menuViewRef.current = 'main';
     setSkirmishFlowActive(false);
@@ -576,6 +730,7 @@ export default function App() {
   };
 
   const handleOpenInGameSettings = () => {
+    setChatHistoryOpen(false);
     if (engine.phase === 'playing') {
       engine.togglePause();
     }
@@ -650,7 +805,14 @@ export default function App() {
             }
             return;
           }
-          engine.handleMouseDown(p.x, p.y, e.button, e.shiftKey, e.ctrlKey || e.metaKey);
+          engine.handleMouseDown(
+            p.x,
+            p.y,
+            e.button,
+            e.shiftKey,
+            e.ctrlKey || e.metaKey,
+            e.altKey
+          );
         }}
         onMouseMove={(e) => {
           const p = toCanvasLocal(e.clientX, e.clientY);
@@ -736,6 +898,8 @@ export default function App() {
           theme={hud.theme}
           volume={hud.volume}
           muted={hud.muted}
+          defaultAutoUpgradeHq={hud.defaultAutoUpgradeHq}
+          batchShortageMode={hud.batchShortageMode}
           onChangeDifficulty={handleChangeDifficulty}
           onChangeBattleMode={(mode: BattleMode) => engine.setBattleMode(mode)}
           onChangeObserverFormat={(fmt: ObserverBattleFormat) => engine.setObserverFormat(fmt)}
@@ -752,7 +916,14 @@ export default function App() {
             engine.setBotConfig(idx, patch)
           }
           onChangeEconomySpeed={(spd: EconomySpeedMultiplier) => engine.setEconomySpeed(spd)}
+          onSetEconomySpeedForTeam={(team: TeamId, spd: EconomySpeedMultiplier) =>
+            engine.setEconomySpeedForTeam(team, spd)
+          }
           onChangeFogOfWar={(enabled: boolean) => engine.setFogOfWar(enabled)}
+          onSetStartEconLevelForAll={(level: EconLevel) => engine.setStartEconLevelForAll(level)}
+          onSetStartEconLevelForTeam={(team: TeamId, level: EconLevel) =>
+            engine.setStartEconLevelForTeam(team, level)
+          }
           onSetStartingUnitsForAll={(units: StartingUnitsMap) => engine.setStartingUnitsForAll(units)}
           onSetStartingUnitsForTeam={(team: TeamId, units: StartingUnitsMap) =>
             engine.setStartingUnitsForTeam(team, units)
@@ -762,6 +933,12 @@ export default function App() {
           onChangeVolume={(v) => engine.setVolume(v)}
           onToggleMute={handleToggleMute}
           onChangeTheme={(t: UiTheme) => engine.setTheme(t)}
+          onChangeDefaultAutoUpgradeHq={(enabled: boolean) =>
+            engine.setDefaultAutoUpgradeHq(enabled)
+          }
+          onChangeBatchShortageMode={(mode: BatchShortageMode) =>
+            engine.setBatchShortageMode(mode)
+          }
           onExitToSplash={() => {
             setMenuView('main');
             menuViewRef.current = 'main';
@@ -804,25 +981,40 @@ export default function App() {
           engine={engine}
           hud={hud}
           onSpawnUnit={handleSpawnUnit}
+          onCancelQueueItem={(batchId, wholeBatch) =>
+            engine.cancelProductionQueueItem(batchId, wholeBatch)
+          }
+          onSetUnitAutoSquad={(specId, squadNum) => engine.setUnitAutoSquad(specId, squadNum)}
           onSelectBuild={handleSelectBuild}
           onSelectTab={(tab) => engine.handleCategoryTab(tab, false)}
           onStepPage={(delta) => engine.stepDockPage(delta)}
           onToggleHotkeyHints={() => engine.toggleHotkeyHints()}
           onFilterSelectionBySpec={(specId) => engine.filterSelectionBySpec(specId)}
           onUpgradeEcon={handleUpgradeEcon}
+          onToggleAutoUpgrade={() => engine.toggleAutoUpgradeHq()}
           onToggleMute={handleToggleMute}
           onOpenSettings={handleOpenInGameSettings}
           onTogglePause={() => engine.togglePause()}
           onToggleSpeed={cycleSpeed}
-          onCenterHq={() => engine.handleHqHotkey()}
-          onFocusHq={(faction) => engine.focusHq(faction)}
+          onCenterHq={() =>
+            engine.isSpectatingMatch() ? engine.centerOnHq(true) : engine.handleHqHotkey()
+          }
+          onFocusHq={(faction) => engine.focusHq(faction, true)}
           onSelectSquad={(n) => engine.selectSquad(n)}
           onAssignSquad={(n) => engine.overwriteSquad(n)}
           onAddToSquad={(n) => engine.addToSquad(n)}
           onSetFormation={(f: FormationType) => engine.setFormation(f, true)}
           onSetSpacing={(s) => engine.setFormationSpacing(s)}
+          onSetStance={(stance) => engine.setSelectedUnitsStance(stance)}
+          onTogglePatrol={() => engine.togglePatrolMode()}
+          onTogglePingMode={(kind: TacticalPingKind) => engine.togglePingMode(kind)}
+          onSetHqRallyMode={(mode: HqRallyMode) => engine.setHqRallyMode(mode)}
+          onClearHqRallyPoints={(mode?: HqRallyMode) => engine.clearHqRallyPoints(mode)}
           onUnload={() => engine.unloadSelected()}
           onExitToMenu={() => triggerSceneTransition('menu')}
+          chatHistoryOpen={chatHistoryOpen}
+          onToggleChatHistory={() => setChatHistoryOpen((v) => !v)}
+          onCloseChatHistory={() => setChatHistoryOpen(false)}
         />
       )}
 
@@ -862,9 +1054,17 @@ export default function App() {
         muted={hud.muted}
         theme={hud.theme}
         playerColor={hud.playerColor}
+        defaultAutoUpgradeHq={hud.defaultAutoUpgradeHq}
+        batchShortageMode={hud.batchShortageMode}
         onChangeVolume={(v) => engine.setVolume(v)}
         onToggleMute={handleToggleMute}
         onChangeTheme={(t: UiTheme) => engine.setTheme(t)}
+        onChangeDefaultAutoUpgradeHq={(enabled: boolean) =>
+          engine.setDefaultAutoUpgradeHq(enabled)
+        }
+        onChangeBatchShortageMode={(mode: BatchShortageMode) =>
+          engine.setBatchShortageMode(mode)
+        }
         onClose={() => setSettingsOpen(false)}
       />
 

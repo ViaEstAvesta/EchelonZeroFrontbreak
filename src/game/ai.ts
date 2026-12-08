@@ -19,7 +19,10 @@ import {
   FactionId,
   FormationType,
   Headquarter,
+  HudNoticeTone,
   MapData,
+  TacticalAreaRect,
+  TacticalPingKind,
   TeamId,
   Unit,
   UnitId,
@@ -53,6 +56,19 @@ export interface BotCommander {
   plannedGoal: BotPlannedGoal | null;
   targetStickinessTimer: number;
   internalTime: number;
+  economySpeed?: number;
+  lastHandledPingId?: number;
+  activePingOrder?: {
+    pingId: number;
+    kind: TacticalPingKind;
+    x: number;
+    y: number;
+    expiresAt: number;
+    targetFaction?: FactionId | null;
+    areaRect?: TacticalAreaRect | null;
+  } | null;
+  radioAttackCooldownUntil?: number;
+  radioDistressCooldownUntil?: number;
 }
 
 export interface AiCallbacks {
@@ -70,6 +86,8 @@ export interface AiCallbacks {
   orderRepairBuilding: (sapper: Unit, bld: Building) => void;
   orderRepairHq: (sapper: Unit, hq: Headquarter) => void;
   orderDockDepot: (vehicle: Unit, depot: Building) => void;
+  orderPatrol?: (units: Unit[], route: Vec2[]) => void;
+  onTeamRadio?: (faction: FactionId, message: string, tone?: HudNoticeTone) => void;
 }
 
 export interface RivalProfile {
@@ -119,6 +137,7 @@ interface DifficultyParams {
   usesPlateauControl: boolean;
   usesKiting: boolean;
   usesAirRaids: boolean;
+  usesPerimeterPatrol: boolean;
   focusFires: boolean;
 }
 
@@ -149,6 +168,7 @@ export function getDifficultyParams(diff: Difficulty): DifficultyParams {
         usesPlateauControl: false,
         usesKiting: false,
         usesAirRaids: false,
+        usesPerimeterPatrol: false,
         focusFires: false,
       };
     case 'medium':
@@ -174,6 +194,7 @@ export function getDifficultyParams(diff: Difficulty): DifficultyParams {
         usesPlateauControl: false,
         usesKiting: false,
         usesAirRaids: false,
+        usesPerimeterPatrol: false,
         focusFires: false,
       };
     case 'hard':
@@ -199,6 +220,7 @@ export function getDifficultyParams(diff: Difficulty): DifficultyParams {
         usesPlateauControl: true,
         usesKiting: true,
         usesAirRaids: true,
+        usesPerimeterPatrol: true,
         focusFires: true,
       };
     case 'extreme':
@@ -224,6 +246,7 @@ export function getDifficultyParams(diff: Difficulty): DifficultyParams {
         usesPlateauControl: true,
         usesKiting: true,
         usesAirRaids: true,
+        usesPerimeterPatrol: true,
         focusFires: true,
       };
   }
@@ -236,7 +259,7 @@ export function createBotCommanders(
   botConfigs: BotConfig[],
   economySpeed = 1
 ): BotCommander[] {
-  const count = Math.max(1, Math.min(11, botCount));
+  const count = Math.max(1, Math.min(12, botCount));
 
   const bots: BotCommander[] = [];
   for (let i = 0; i < count; i++) {
@@ -250,6 +273,7 @@ export function createBotCommanders(
     const tier = ECONOMY_TIERS[startEconLevel] ?? ECONOMY_TIERS[0];
     const startGold =
       cfg?.startGold !== null && cfg?.startGold !== undefined ? cfg.startGold : params.startGold;
+    const botEconSpeed = cfg?.economySpeed ?? economySpeed;
 
     bots.push({
       index: i,
@@ -259,7 +283,7 @@ export function createBotCommanders(
       economy: {
         gold: startGold,
         maxGold: tier.maxGold,
-        incomePerSec: tier.income * params.incomeMult * economySpeed,
+        incomePerSec: tier.income * params.incomeMult * botEconSpeed,
         econLevel: startEconLevel,
         totalEarned: 0,
         totalSpent: 0,
@@ -274,6 +298,7 @@ export function createBotCommanders(
       plannedGoal: null,
       targetStickinessTimer: 0,
       internalTime: 0,
+      economySpeed: botEconSpeed,
     });
   }
   return bots;
@@ -437,6 +462,16 @@ function selectPrimaryRival(
       score += p.homeDefenseValue < 50 ? 0.65 : 0;
     }
 
+    // Player coalition attack ping priority
+    if (
+      bot.activePingOrder &&
+      bot.internalTime < bot.activePingOrder.expiresAt &&
+      bot.activePingOrder.kind === 'attack' &&
+      bot.activePingOrder.targetFaction === p.faction
+    ) {
+      score += 4.2;
+    }
+
     // Hysteresis prevents oscillating targets every frame
     if (p.faction === bot.preferredTargetFaction && bot.targetStickinessTimer > 0) {
       score += 0.95;
@@ -470,6 +505,7 @@ export function updateBotCommanders(
 ) {
   const livingHqs = hqs.filter((h) => !h.destroyed);
   if (battleMode === 'ffa' && livingHqs.length <= 1) return;
+  const isObserverMatch = !hqs.some((h) => h.faction === 'player');
 
   for (const bot of bots) {
     const myHq = hqs.find((h) => h.faction === bot.faction);
@@ -486,10 +522,14 @@ export function updateBotCommanders(
     const params = getDifficultyParams(bot.difficulty);
     bot.internalTime += dt;
     bot.targetStickinessTimer = Math.max(0, bot.targetStickinessTimer - dt);
+    if (bot.activePingOrder && bot.internalTime >= bot.activePingOrder.expiresAt) {
+      bot.activePingOrder = null;
+    }
 
-    // Fair income multiplier per difficulty and global economy tempo
+    // Fair income multiplier per difficulty and participant economy tempo
     const baseIncome = ECONOMY_TIERS[bot.economy.econLevel].income;
-    bot.economy.incomePerSec = baseIncome * params.incomeMult * economySpeed;
+    const botEconSpeed = bot.economySpeed ?? economySpeed;
+    bot.economy.incomePerSec = baseIncome * params.incomeMult * botEconSpeed;
     bot.economy = advanceEconomy(bot.economy, dt);
 
     bot.thinkTimer -= dt;
@@ -555,6 +595,21 @@ export function updateBotCommanders(
       totalThreatNearHq > 18 &&
       (totalThreatNearHq > myHomeDefensePower * 0.85 || myHq.hp < myHq.maxHp * 0.72);
 
+    const canEmitBotTeamRadio =
+      battleMode === 'team' &&
+      Boolean(cb.onTeamRadio) &&
+      (isObserverMatch || !areFactionsHostile('player', bot.faction, battleMode, teamMap));
+
+    if (
+      canEmitBotTeamRadio &&
+      threatsNearHq.length > 0 &&
+      (emergencyDefense || (myHq.hp < myHq.maxHp * 0.78 && totalThreatNearHq >= 32)) &&
+      bot.internalTime >= (bot.radioDistressCooldownUntil ?? 0)
+    ) {
+      bot.radioDistressCooldownUntil = bot.internalTime + 28;
+      cb.onTeamRadio?.(bot.faction, 'Нужна помощь на базе — враг прорывается к штабу!', 'critical');
+    }
+
     if (emergencyDefense || totalThreatNearHq >= 45) {
       bot.posture = 'defend';
     } else if (
@@ -599,6 +654,9 @@ export function updateBotCommanders(
       }
       if (params.usesPlateauControl && threatsNearHq.length === 0) {
         runPlateauControlMicro(myActiveUnits, myHq, targetHq, map, cb);
+      }
+      if (params.usesPerimeterPatrol && !emergencyDefense) {
+        runPerimeterPatrolMicro(bot, myActiveUnits, myHq, targetHq, map, cb);
       }
       if (params.usesAirRaids) {
         runAirStrikeMicro(bot, myActiveUnits, profiles, primaryRival, cb);
@@ -829,16 +887,120 @@ export function updateBotCommanders(
           primaryRival.hqHpRatio < 0.55);
 
       if (readyByStrength && !emergencyDefense) {
-        executeOffensiveWave(
-          bot,
-          params,
-          myHq,
-          primaryRival,
-          strikeForce,
-          totalEnemySplash,
-          map,
-          cb
-        );
+        const activePing =
+          bot.activePingOrder && bot.internalTime < bot.activePingOrder.expiresAt
+            ? bot.activePingOrder
+            : null;
+        const isAlliedToPlayer =
+          battleMode === 'team' && !areFactionsHostile('player', bot.faction, battleMode, teamMap);
+
+        if (isAlliedToPlayer && activePing && activePing.kind === 'rally') {
+          const rallyDir = Math.atan2(activePing.y - myHq.y, activePing.x - myHq.x);
+          const angleOff = (bot.index % 6) * ((Math.PI * 2) / 6);
+          const rallyCenter = {
+            x: Math.max(70, Math.min(map.width - 70, activePing.x + Math.cos(angleOff) * 44)),
+            y: Math.max(70, Math.min(map.height - 70, activePing.y + Math.sin(angleOff) * 44)),
+          };
+          const slots = computeFormationPositions(rallyCenter, rallyDir, strikeForce, 'line', 34);
+          for (const u of strikeForce) {
+            const slot = slots.get(u.id) ?? rallyCenter;
+            cb.orderAttackMove([u], slot.x, slot.y);
+          }
+        } else if (
+          isAlliedToPlayer &&
+          activePing &&
+          activePing.kind === 'attack' &&
+          activePing.areaRect
+        ) {
+          const rect = activePing.areaRect;
+          const isHostileFn = (otherFaction: FactionId) =>
+            areFactionsHostile(bot.faction, otherFaction, battleMode, teamMap);
+          const areaUnit = units
+            .filter(
+              (u) =>
+                u.hp > 0 &&
+                !u.boardedInId &&
+                isHostileFn(u.faction) &&
+                u.x >= rect.x1 &&
+                u.x <= rect.x2 &&
+                u.y >= rect.y1 &&
+                u.y <= rect.y2
+            )
+            .sort(
+              (a, b) =>
+                distance(a.x, a.y, activePing.x, activePing.y) -
+                distance(b.x, b.y, activePing.x, activePing.y)
+            )[0];
+          const areaBld = !areaUnit
+            ? buildings.find(
+                (b) =>
+                  b.hp > 0 &&
+                  !b.isRuin &&
+                  isHostileFn(b.faction) &&
+                  b.x >= rect.x1 &&
+                  b.x <= rect.x2 &&
+                  b.y >= rect.y1 &&
+                  b.y <= rect.y2
+              )
+            : undefined;
+          const areaHq =
+            !areaUnit && !areaBld
+              ? hqs.find(
+                  (h) =>
+                    !h.destroyed &&
+                    isHostileFn(h.faction) &&
+                    h.x >= rect.x1 &&
+                    h.x <= rect.x2 &&
+                    h.y >= rect.y1 &&
+                    h.y <= rect.y2
+                )
+              : undefined;
+          if (areaUnit) {
+            cb.orderAttackUnit(strikeForce, areaUnit);
+          } else if (areaBld) {
+            cb.orderAttackBuilding(strikeForce, areaBld);
+          } else if (areaHq) {
+            cb.orderAttackHq(strikeForce, areaHq);
+          } else {
+            const waveDir = Math.atan2(activePing.y - myHq.y, activePing.x - myHq.x);
+            const slots = computeFormationPositions(
+              { x: activePing.x, y: activePing.y },
+              waveDir,
+              strikeForce,
+              'line',
+              34
+            );
+            for (const u of strikeForce) {
+              const slot = slots.get(u.id) ?? { x: activePing.x, y: activePing.y };
+              cb.orderAttackMove([u], slot.x, slot.y);
+            }
+          }
+        } else {
+          executeOffensiveWave(
+            bot,
+            params,
+            myHq,
+            primaryRival,
+            strikeForce,
+            totalEnemySplash,
+            map,
+            cb
+          );
+          const fullPushThreshold =
+            bot.difficulty === 'extreme' ? 6 : bot.difficulty === 'hard' ? 6 : 5;
+          if (
+            canEmitBotTeamRadio &&
+            (strikeForce.length >= fullPushThreshold || primaryRival.hqHpRatio < 0.55) &&
+            bot.internalTime >= (bot.radioAttackCooldownUntil ?? 0)
+          ) {
+            bot.radioAttackCooldownUntil = bot.internalTime + 34;
+            cb.onTeamRadio?.(
+              bot.faction,
+              `Начинаю штурм базы ${targetHq.name}, поддержите!`,
+              'milestone'
+            );
+          }
+        }
       }
     }
   }
@@ -1587,6 +1749,108 @@ function runTransportMicro(
       isPointOnIsland(map, trans.x, trans.y)
     ) {
       cb.orderUnload(trans);
+    }
+  }
+}
+
+function buildPerimeterArcRoute(
+  myHq: Headquarter,
+  targetHq: Headquarter,
+  map: MapData,
+  radius: number,
+  angleOffsets: number[],
+  requirePassableGround: boolean
+): Vec2[] {
+  const baseDir = Math.atan2(targetHq.y - myHq.y, targetHq.x - myHq.x);
+  const route: Vec2[] = [];
+
+  for (const offset of angleOffsets) {
+    const a = baseDir + offset;
+    const rawX = Math.max(70, Math.min(map.width - 70, myHq.x + Math.cos(a) * radius));
+    const rawY = Math.max(70, Math.min(map.height - 70, myHq.y + Math.sin(a) * radius));
+    if (!requirePassableGround) {
+      route.push({ x: rawX, y: rawY });
+      continue;
+    }
+    if (!isPointOnIsland(map, rawX, rawY)) continue;
+    const blocked = map.obstacles.some(
+      (o) =>
+        o.type !== 'plateau' &&
+        Math.hypot(rawX - o.x, rawY - o.y) <= o.radius + 22
+    );
+    if (!blocked) {
+      route.push({ x: rawX, y: rawY });
+    }
+  }
+
+  return route;
+}
+
+function runPerimeterPatrolMicro(
+  bot: BotCommander,
+  myActiveUnits: Unit[],
+  myHq: Headquarter,
+  targetHq: Headquarter,
+  map: MapData,
+  cb: AiCallbacks
+) {
+  if (!cb.orderPatrol) return;
+
+  const isGroundAa = (u: Unit) => u.specId === 'veh_aa_truck' || u.specId === 'inf_aa';
+  const isPatrolCapableAir = (u: Unit) =>
+    u.specId === 'air_fighter' || u.specId === 'air_recon_jet' || u.specId === 'air_light_heli';
+
+  const desiredAa = bot.difficulty === 'extreme' ? 2 : 1;
+  const currentAaPatrol = myActiveUnits.filter((u) => u.order === 'patrol' && isGroundAa(u)).length;
+  if (currentAaPatrol < desiredAa) {
+    const idleAa = myActiveUnits
+      .filter(
+        (u) =>
+          u.order === 'idle' &&
+          isGroundAa(u) &&
+          distance(u.x, u.y, myHq.x, myHq.y) < 520
+      )
+      .slice(0, desiredAa - currentAaPatrol);
+
+    if (idleAa.length > 0) {
+      const groundRadius = Math.min(245, Math.max(150, myHq.territoryRadius * 0.62));
+      idleAa.forEach((unit, idx) => {
+        const slotIndex = currentAaPatrol + idx;
+        const angles =
+          slotIndex % 2 === 0 ? [-0.95, 0, 0.95] : [1.05, 0.15, -0.85];
+        const route = buildPerimeterArcRoute(myHq, targetHq, map, groundRadius, angles, true);
+        if (route.length >= 2) {
+          cb.orderPatrol!([unit], route);
+        }
+      });
+    }
+  }
+
+  const desiredAir = bot.difficulty === 'extreme' ? 2 : 1;
+  const currentAirPatrol = myActiveUnits.filter(
+    (u) => u.order === 'patrol' && UNIT_SPECS[u.specId].category === 'air'
+  ).length;
+  if (currentAirPatrol < desiredAir) {
+    const idleAirPatrol = myActiveUnits
+      .filter((u) => u.order === 'idle' && isPatrolCapableAir(u))
+      .sort((a, b) => {
+        const rank = (id: UnitId) =>
+          id === 'air_fighter' ? 0 : id === 'air_recon_jet' ? 1 : 2;
+        return rank(a.specId) - rank(b.specId);
+      })
+      .slice(0, desiredAir - currentAirPatrol);
+
+    if (idleAirPatrol.length > 0) {
+      const airRadius = Math.min(340, Math.max(220, myHq.territoryRadius * 0.85));
+      idleAirPatrol.forEach((unit, idx) => {
+        const slotIndex = currentAirPatrol + idx;
+        const angles =
+          slotIndex % 2 === 0 ? [-1.15, 0, 1.15] : [1.25, -0.1, -1.25];
+        const route = buildPerimeterArcRoute(myHq, targetHq, map, airRadius, angles, false);
+        if (route.length >= 2) {
+          cb.orderPatrol!([unit], route);
+        }
+      });
     }
   }
 }

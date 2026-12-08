@@ -35,6 +35,7 @@ import {
   BattleMode,
   BotConfig,
   Difficulty,
+  EconLevel,
   EconomySpeedMultiplier,
   ObserverBattleFormat,
   PlayerConfig,
@@ -69,7 +70,10 @@ interface AdvancedSettingsPanelProps {
   onChangePlayerConfig: (patch: Partial<PlayerConfig>) => void;
   onChangeBotConfig: (index: number, patch: Partial<BotConfig>) => void;
   onChangeEconomySpeed: (speed: EconomySpeedMultiplier) => void;
+  onSetEconomySpeedForTeam: (team: TeamId, speed: EconomySpeedMultiplier) => void;
   onChangeFogOfWar: (enabled: boolean) => void;
+  onSetStartEconLevelForAll: (level: EconLevel) => void;
+  onSetStartEconLevelForTeam: (team: TeamId, level: EconLevel) => void;
   onSetStartingUnitsForAll: (units: StartingUnitsMap) => void;
   onSetStartingUnitsForTeam: (team: TeamId, units: StartingUnitsMap) => void;
   onOpenModifiers: () => void;
@@ -100,7 +104,10 @@ export function AdvancedSettingsPanel({
   onChangePlayerConfig,
   onChangeBotConfig,
   onChangeEconomySpeed,
+  onSetEconomySpeedForTeam,
   onChangeFogOfWar,
+  onSetStartEconLevelForAll,
+  onSetStartEconLevelForTeam,
   onSetStartingUnitsForAll,
   onSetStartingUnitsForTeam,
   onOpenModifiers,
@@ -109,10 +116,29 @@ export function AdvancedSettingsPanel({
   const unitsEditorRef = useRef<HTMLDivElement | null>(null);
   const modifiersSheen = useOneShotSheen();
   const doneSheen = useOneShotSheen();
+  const [econScope, setEconScope] = useState<'participant' | 'all' | 'team'>('all');
+  const [econTarget, setEconTarget] = useState<'player' | number>('player');
+  const [econTeamTarget, setEconTeamTarget] = useState<TeamId>(1);
   const difficulties: Difficulty[] = ['easy', 'medium', 'hard', 'extreme'];
 
   const isTeamFormat =
     battleMode === 'team' || (battleMode === 'observer' && observerFormat === 'team');
+
+  useEffect(() => {
+    if (battleMode === 'observer') {
+      if (econTarget === 'player' || (typeof econTarget === 'number' && econTarget >= botCount)) {
+        setEconTarget(0);
+      }
+    } else if (typeof econTarget === 'number' && econTarget >= botCount) {
+      setEconTarget('player');
+    }
+  }, [battleMode, botCount, econTarget]);
+
+  useEffect(() => {
+    if (!isTeamFormat && econScope === 'team') {
+      setEconScope('participant');
+    }
+  }, [isTeamFormat, econScope]);
 
   const activeRosterMap: StartingUnitsMap =
     unitsScope === 'participant'
@@ -240,6 +266,62 @@ export function AdvancedSettingsPanel({
     };
   }, []);
 
+  const scopedEconLevels: EconLevel[] = (() => {
+    const levels: EconLevel[] = [];
+    if (unitsScope === 'participant') {
+      if (unitsTarget === 'player' && battleMode !== 'observer') {
+        levels.push(playerConfig.startEconLevel);
+      } else {
+        const botIdx = typeof unitsTarget === 'number' ? unitsTarget : 0;
+        levels.push(botConfigs[botIdx]?.startEconLevel ?? 0);
+      }
+    } else if (unitsScope === 'all') {
+      if (battleMode !== 'observer') {
+        levels.push(playerConfig.startEconLevel);
+      }
+      for (let i = 0; i < botCount; i++) {
+        levels.push(botConfigs[i]?.startEconLevel ?? 0);
+      }
+    } else {
+      if (battleMode !== 'observer' && playerTeam === unitsTeamTarget) {
+        levels.push(playerConfig.startEconLevel);
+      }
+      for (let i = 0; i < botCount; i++) {
+        const t = botConfigs[i]?.team ?? (i % 2 === 0 ? 2 : 1);
+        if (t === unitsTeamTarget) {
+          levels.push(botConfigs[i]?.startEconLevel ?? 0);
+        }
+      }
+    }
+    return levels;
+  })();
+
+  const uniformScopedEconLevel: EconLevel | null =
+    scopedEconLevels.length > 0 && scopedEconLevels.every((lvl) => lvl === scopedEconLevels[0])
+      ? scopedEconLevels[0]
+      : null;
+
+  const scopedEconSummary =
+    scopedEconLevels.length === 0
+      ? 'Нет участников'
+      : uniformScopedEconLevel !== null
+        ? `Ур. ${uniformScopedEconLevel + 1}`
+        : `Разная (Ур. ${Math.min(...scopedEconLevels) + 1}–${Math.max(...scopedEconLevels) + 1})`;
+
+  const applyScopedEconLevel = (level: EconLevel) => {
+    soundEngine.playClick(560 + level * 25);
+    if (unitsScope === 'all') {
+      onSetStartEconLevelForAll(level);
+    } else if (unitsScope === 'team') {
+      onSetStartEconLevelForTeam(unitsTeamTarget, level);
+    } else if (unitsTarget === 'player' && battleMode !== 'observer') {
+      onChangePlayerConfig({ startEconLevel: level });
+    } else {
+      const botIdx = typeof unitsTarget === 'number' ? unitsTarget : 0;
+      onChangeBotConfig(botIdx, { startEconLevel: level });
+    }
+  };
+
   const applyUnitsMap = (next: StartingUnitsMap) => {
     const clean: StartingUnitsMap = {};
     for (const [k, v] of Object.entries(next)) {
@@ -300,6 +382,9 @@ export function AdvancedSettingsPanel({
     const influence = isPlayer ? playerConfig.influenceScale : botCfg?.influenceScale ?? 1;
     const startGold = isPlayer ? playerConfig.startGold : botCfg?.startGold ?? null;
     const startEcon = isPlayer ? playerConfig.startEconLevel : botCfg?.startEconLevel ?? 0;
+    const participantEconSpeed = isPlayer
+      ? (playerConfig.economySpeed ?? economySpeed)
+      : (botCfg?.economySpeed ?? economySpeed);
     const unitsMap = isPlayer
       ? playerConfig.startingUnits
       : botCfg?.startingUnits ?? DEFAULT_STARTING_UNITS;
@@ -332,9 +417,9 @@ export function AdvancedSettingsPanel({
         }}
         className="rounded-xl border p-3 flex flex-col gap-2.5 transition-all duration-300"
       >
-        {/* Row Header: Participant Name + Team Indicator + Color Swatches */}
+        {/* Row Header: Participant Name + Team Indicator + Econ Tempo + Color Swatches */}
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
             <span
               className="w-3.5 h-3.5 rounded-[4px] shrink-0 border border-white/25 shadow-sm transition-colors duration-500"
               style={{ backgroundColor: accent }}
@@ -350,6 +435,16 @@ export function AdvancedSettingsPanel({
                 · Команда {teamId}
               </span>
             )}
+            <span
+              className="font-mono-tabular text-[10.5px] font-bold px-1.5 py-0.5 rounded border shrink-0"
+              style={{
+                backgroundColor: palette.panelSubBg,
+                borderColor: participantEconSpeed !== 1 ? 'rgba(201, 150, 59, 0.45)' : palette.panelBorder,
+                color: participantEconSpeed !== 1 ? '#D97706' : palette.textMuted,
+              }}
+            >
+              Темп {Number.isInteger(participantEconSpeed) ? `${participantEconSpeed}.0x` : `${participantEconSpeed}x`}
+            </span>
           </div>
 
           <div className="grid grid-cols-8 gap-1 shrink-0">
@@ -685,7 +780,66 @@ export function AdvancedSettingsPanel({
   const visibleRosterIds = chipOrder.filter(
     (id) => (activeRosterMap[id] ?? 0) > 0 || id in exitingChips
   );
-  const econSpeedIdx = Math.max(0, ECONOMY_SPEED_OPTIONS.indexOf(economySpeed));
+  const scopedEconSpeeds: EconomySpeedMultiplier[] = (() => {
+    const out: EconomySpeedMultiplier[] = [];
+    if (econScope === 'participant') {
+      if (econTarget === 'player' && battleMode !== 'observer') {
+        out.push(playerConfig.economySpeed ?? economySpeed);
+      } else {
+        const botIdx = typeof econTarget === 'number' ? econTarget : 0;
+        out.push(botConfigs[botIdx]?.economySpeed ?? economySpeed);
+      }
+    } else if (econScope === 'all') {
+      if (battleMode !== 'observer') {
+        out.push(playerConfig.economySpeed ?? economySpeed);
+      }
+      for (let i = 0; i < botCount; i++) {
+        out.push(botConfigs[i]?.economySpeed ?? economySpeed);
+      }
+    } else {
+      if (battleMode !== 'observer' && playerTeam === econTeamTarget) {
+        out.push(playerConfig.economySpeed ?? economySpeed);
+      }
+      for (let i = 0; i < botCount; i++) {
+        const t = botConfigs[i]?.team ?? (i % 2 === 0 ? 2 : 1);
+        if (t === econTeamTarget) {
+          out.push(botConfigs[i]?.economySpeed ?? economySpeed);
+        }
+      }
+    }
+    return out;
+  })();
+
+  const uniformScopedEconSpeed: EconomySpeedMultiplier | null =
+    scopedEconSpeeds.length > 0 && scopedEconSpeeds.every((s) => s === scopedEconSpeeds[0])
+      ? scopedEconSpeeds[0]
+      : null;
+
+  const formatEconSpeed = (spd: number) => (Number.isInteger(spd) ? `${spd}.0x` : `${spd}x`);
+
+  const scopedEconSpeedMeta =
+    scopedEconSpeeds.length === 0
+      ? 'Нет участников'
+      : uniformScopedEconSpeed !== null
+        ? `Множитель ${formatEconSpeed(uniformScopedEconSpeed)}`
+        : `Разный (${formatEconSpeed(Math.min(...scopedEconSpeeds))}–${formatEconSpeed(Math.max(...scopedEconSpeeds))})`;
+
+  const applyScopedEconSpeed = (spd: EconomySpeedMultiplier) => {
+    soundEngine.playClick(580 + spd * 35);
+    if (econScope === 'all') {
+      onChangeEconomySpeed(spd);
+    } else if (econScope === 'team') {
+      onSetEconomySpeedForTeam(econTeamTarget, spd);
+    } else if (econTarget === 'player' && battleMode !== 'observer') {
+      onChangePlayerConfig({ economySpeed: spd });
+    } else {
+      const botIdx = typeof econTarget === 'number' ? econTarget : 0;
+      onChangeBotConfig(botIdx, { economySpeed: spd });
+    }
+  };
+
+  const activeCarriageSpeed = uniformScopedEconSpeed ?? economySpeed;
+  const econSpeedIdx = Math.max(0, ECONOMY_SPEED_OPTIONS.indexOf(activeCarriageSpeed));
   const econCols = 5;
   const econGapPx = 6;
   const econRows = Math.max(1, Math.ceil(ECONOMY_SPEED_OPTIONS.length / econCols));
@@ -694,27 +848,152 @@ export function AdvancedSettingsPanel({
 
   return (
     <div key="menu-advanced" className="menu-stage-in flex flex-col gap-3.5">
-      {/* 1. Темп экономики (2D Gliding Track + Bordered Tiles + Animated Multiplier) */}
+      {/* 1. Темп экономики (Scoped: All / Teams / Participant + 2D Gliding Track) */}
       <SectionSurface
         palette={palette}
         title="Темп экономики"
         icon={
-          <span key={`econ-zap-${economySpeed}`} className="inline-flex animate-econ-zap">
+          <span key={`econ-zap-${uniformScopedEconSpeed ?? 'mixed'}`} className="inline-flex animate-econ-zap">
             <Zap className="w-3.5 h-3.5" />
           </span>
         }
         rightMeta={
-          <span
-            key={`econ-meta-${economySpeed}`}
-            data-testid="econ-speed-meta"
-            className="inline-flex items-center gap-1.5 font-mono-tabular text-xs font-bold text-[#C9963B] animate-text-swap"
-          >
-            <span>
-              Множитель {Number.isInteger(economySpeed) ? `${economySpeed}.0x` : `${economySpeed}x`}
+          <div className="flex items-center gap-2 flex-wrap justify-end">
+            <div
+              className="flex items-center gap-0.5 p-0.5 rounded-lg border"
+              style={{ backgroundColor: palette.panelBg, borderColor: palette.panelBorder }}
+            >
+              <button
+                type="button"
+                data-testid="econ-scope-participant"
+                onClick={() => {
+                  soundEngine.playClick(590);
+                  setEconScope('participant');
+                }}
+                style={
+                  econScope === 'participant'
+                    ? { backgroundColor: playerColor, color: '#FFFFFF' }
+                    : { backgroundColor: 'transparent', color: palette.textMuted }
+                }
+                className="px-2 py-0.5 rounded-md text-[10.5px] font-semibold cursor-pointer whitespace-nowrap transition-[background-color,color] duration-300"
+              >
+                Участник
+              </button>
+              <button
+                type="button"
+                data-testid="econ-scope-all"
+                onClick={() => {
+                  soundEngine.playClick(610);
+                  setEconScope('all');
+                }}
+                style={
+                  econScope === 'all'
+                    ? { backgroundColor: playerColor, color: '#FFFFFF' }
+                    : { backgroundColor: 'transparent', color: palette.textMuted }
+                }
+                className="px-2 py-0.5 rounded-md text-[10.5px] font-semibold cursor-pointer whitespace-nowrap transition-[background-color,color] duration-300"
+              >
+                Для всех
+              </button>
+              {isTeamFormat && (
+                <button
+                  type="button"
+                  data-testid="econ-scope-team"
+                  onClick={() => {
+                    soundEngine.playClick(620);
+                    setEconScope('team');
+                  }}
+                  style={
+                    econScope === 'team'
+                      ? { backgroundColor: playerColor, color: '#FFFFFF' }
+                      : { backgroundColor: 'transparent', color: palette.textMuted }
+                  }
+                  className="px-2 py-0.5 rounded-md text-[10.5px] font-semibold cursor-pointer whitespace-nowrap transition-[background-color,color] duration-300"
+                >
+                  По командам
+                </button>
+              )}
+            </div>
+            <span
+              key={`econ-meta-${scopedEconSpeedMeta}`}
+              data-testid="econ-speed-meta"
+              className="inline-flex items-center gap-1.5 font-mono-tabular text-xs font-bold text-[#C9963B] animate-text-swap whitespace-nowrap"
+            >
+              <span>{scopedEconSpeedMeta}</span>
             </span>
-          </span>
+          </div>
         }
       >
+        {econScope === 'participant' && (
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {(
+              [
+                ...(battleMode !== 'observer'
+                  ? [{ id: 'player' as const, label: 'Вы', color: playerColor, testId: 'econ-target-player' }]
+                  : []),
+                ...Array.from({ length: botCount }).map((_, idx) => ({
+                  id: idx as number,
+                  label: `Бот ${idx + 1}`,
+                  color: botConfigs[idx]?.color ?? '#DC2626',
+                  testId: `econ-target-bot-${idx}`,
+                })),
+              ] as const
+            ).map((entry) => {
+              const active = econTarget === entry.id;
+              const c = entry.color;
+              return (
+                <button
+                  key={entry.testId}
+                  type="button"
+                  data-testid={entry.testId}
+                  onClick={() => {
+                    soundEngine.playClick(600);
+                    setEconTarget(entry.id);
+                  }}
+                  style={{
+                    backgroundColor: active ? c : palette.panelBg,
+                    borderColor: active ? '#E5B55C' : `${c}70`,
+                    color: active ? '#FFFFFF' : palette.textPrimary,
+                    boxShadow: active ? `0 0 14px ${c}55` : undefined,
+                  }}
+                  className="rounded-lg border px-2.5 py-1 text-[11px] font-semibold cursor-pointer transition-all hover:brightness-105 active:scale-95 whitespace-nowrap"
+                >
+                  {entry.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {econScope === 'team' && isTeamFormat && (
+          <div className="grid grid-cols-4 gap-1.5">
+            {TEAM_IDS.map((tid) => {
+              const active = econTeamTarget === tid;
+              const c = TEAM_BADGE_COLORS[tid];
+              return (
+                <button
+                  key={tid}
+                  type="button"
+                  data-testid={`econ-team-target-${tid}`}
+                  onClick={() => {
+                    soundEngine.playClick(600);
+                    setEconTeamTarget(tid);
+                  }}
+                  style={{
+                    backgroundColor: active ? c : palette.panelBg,
+                    borderColor: active ? '#E5B55C' : `${c}75`,
+                    color: active ? '#FFFFFF' : palette.textPrimary,
+                    boxShadow: active ? `0 0 14px ${c}55` : undefined,
+                  }}
+                  className="rounded-lg border py-1 px-2 font-mono-tabular text-[11px] font-bold cursor-pointer transition-all hover:brightness-105 active:scale-95"
+                >
+                  Команда {tid}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         <div
           className="relative rounded-xl border p-1.5"
           style={{
@@ -732,7 +1011,9 @@ export function AdvancedSettingsPanel({
             <div
               aria-hidden="true"
               data-testid="econ-speed-indicator"
-              className="pointer-events-none absolute top-0 left-0 z-10 transition-transform duration-[380ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
+              className={`pointer-events-none absolute top-0 left-0 z-10 transition-[transform,opacity] duration-[380ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                uniformScopedEconSpeed !== null ? 'opacity-100' : 'opacity-0'
+              }`}
               style={{
                 width: `calc((100% - ${(econCols - 1) * econGapPx}px) / ${econCols})`,
                 height: `calc((100% - ${(econRows - 1) * econGapPx}px) / ${econRows})`,
@@ -768,7 +1049,7 @@ export function AdvancedSettingsPanel({
             </div>
 
             {ECONOMY_SPEED_OPTIONS.map((spd) => {
-              const active = economySpeed === spd;
+              const active = uniformScopedEconSpeed === spd;
               const label = Number.isInteger(spd) ? `${spd}.0x` : `${spd}x`;
               return (
                 <div key={spd} className="relative">
@@ -790,14 +1071,12 @@ export function AdvancedSettingsPanel({
                   <button
                     type="button"
                     data-testid={`econ-speed-${spd}`}
-                    onClick={() => {
-                      soundEngine.playClick(580 + spd * 35);
-                      onChangeEconomySpeed(spd);
-                    }}
+                    disabled={scopedEconSpeeds.length === 0}
+                    onClick={() => applyScopedEconSpeed(spd)}
                     style={{
                       color: active ? '#FFFFFF' : palette.textPrimary,
                     }}
-                    className={`group relative z-20 overflow-hidden w-full py-2 px-2 rounded-lg font-mono-tabular text-xs font-bold cursor-pointer transition-[color,transform] duration-[320ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-[1px] active:scale-[0.97] ${
+                    className={`group relative z-20 overflow-hidden w-full py-2 px-2 rounded-lg font-mono-tabular text-xs font-bold cursor-pointer disabled:opacity-40 transition-[color,transform] duration-[320ms] ease-[cubic-bezier(0.22,1,0.36,1)] hover:-translate-y-[1px] active:scale-[0.97] ${
                       active ? 'scale-[1.03]' : ''
                     }`}
                   >
@@ -917,12 +1196,12 @@ export function AdvancedSettingsPanel({
         </div>
       </SectionSurface>
 
-      {/* 4. Конфигуратор стартовых юнитов */}
+      {/* 4. Конфигуратор стартовой развитости и юнитов */}
       <div ref={unitsEditorRef}>
         <SectionSurface
           palette={palette}
           testId="advanced-starting-units"
-          title={`Стартовые юниты · ${totalUnitsSelected}/12`}
+          title={`Стартовая развитость и юниты · ${totalUnitsSelected}/12`}
           icon={<Swords className="w-3.5 h-3.5" />}
           rightMeta={
             <div
@@ -1116,9 +1395,54 @@ export function AdvancedSettingsPanel({
 
           {unitsScope === 'all' && (
             <div className="text-[11px] font-semibold animate-text-swap" style={{ color: '#C9963B' }}>
-              Выбранный состав сразу применяется ко всем участникам матча
+              Выбранная развитость и состав сразу применяются ко всем участникам матча
             </div>
           )}
+
+          {/* Starting HQ Development Level (1-6) in active Scope */}
+          <div
+            data-testid="scoped-econ-panel"
+            className="rounded-lg border px-3 py-2 flex flex-col gap-1.5"
+            style={{
+              backgroundColor: palette.panelBg,
+              borderColor: palette.panelBorder,
+            }}
+          >
+            <div className="flex items-center justify-between gap-2 text-[11px] font-semibold">
+              <span className="inline-flex items-center gap-1.5" style={{ color: palette.textMuted }}>
+                <Building2 className="w-3.5 h-3.5 text-[#C9963B]" />
+                <span>Развитость штаба (уровень экономики)</span>
+              </span>
+              <span
+                data-testid="scoped-econ-summary"
+                className="font-mono-tabular font-bold"
+                style={{ color: uniformScopedEconLevel !== null ? palette.textPrimary : '#C9963B' }}
+              >
+                {scopedEconSummary}
+              </span>
+            </div>
+            <div className="grid grid-cols-6 gap-1.5">
+              {ECONOMY_TIERS.map((tier) => {
+                const active = uniformScopedEconLevel === tier.level;
+                return (
+                  <LuxuryOptionButton
+                    key={tier.level}
+                    palette={palette}
+                    active={active}
+                    activeMode="accent"
+                    accentColor={playerColor}
+                    disabled={scopedEconLevels.length === 0}
+                    title={`Штаб Ур.${tier.level + 1}: доход +${tier.income}/с, лимит ${tier.maxGold}`}
+                    data-testid={`scoped-econ-level-${tier.level}`}
+                    onClick={() => applyScopedEconLevel(tier.level)}
+                    className="h-7 font-mono-tabular text-[11px] font-bold"
+                  >
+                    Ур. {tier.level + 1}
+                  </LuxuryOptionButton>
+                );
+              })}
+            </div>
+          </div>
 
           {/* Presets */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">

@@ -1360,6 +1360,354 @@ test('match telemetry records damageDealt, goldEarned, peakEconLevel, primaryCat
   assert.ok(engine.camera.x > afterDragX, 'WASD should pan camera in gameover');
 });
 
+test('Mass HQ starting EconLevel works for all participants and per team', () => {
+  const engine = new GameEngine();
+  engine.setMapSize(4);
+  engine.regenerateMap(777);
+  engine.setSettings('medium', 4);
+  engine.setBattleMode('team');
+  engine.setPlayerTeam(1);
+  engine.setBotConfig(0, { team: 1 });
+  engine.setBotConfig(1, { team: 2 });
+  engine.setBotConfig(2, { team: 2 });
+  engine.setBotConfig(3, { team: 3 });
+
+  // Team-scoped assignment updates player + Team 1 bots only
+  engine.setStartEconLevelForTeam(1, 3);
+  assert.equal(engine.playerConfig.startEconLevel, 3);
+  assert.equal(engine.botConfigs[0].startEconLevel, 3);
+  assert.equal(engine.botConfigs[1].startEconLevel, 0);
+  assert.equal(engine.botConfigs[2].startEconLevel, 0);
+
+  // Team-scoped assignment for Team 2
+  engine.setStartEconLevelForTeam(2, 4);
+  assert.equal(engine.botConfigs[1].startEconLevel, 4);
+  assert.equal(engine.botConfigs[2].startEconLevel, 4);
+  assert.equal(engine.playerConfig.startEconLevel, 3);
+
+  // Global assignment updates all participants
+  engine.setStartEconLevelForAll(5);
+  assert.equal(engine.playerConfig.startEconLevel, 5);
+  for (const bot of engine.botConfigs) {
+    assert.equal(bot.startEconLevel, 5);
+  }
+
+  // Starting match spawns HQs at configured EconLevel (max level 6 -> econLevel 5)
+  engine.startGame();
+  const snap = engine.getHudSnapshot();
+  assert.equal(snap.econLevel, 5);
+});
+
+test('Switching battle modes preserves participant configs and HQ positions without castling, and observer adds +1 bot slot up to 12', () => {
+  const engine = new GameEngine();
+  engine.setMapSize(7);
+  engine.regenerateMap(5050);
+  // Base FFA max is 11, Observer max is 12
+  assert.equal(engine.getHudSnapshot().maxBots, 11);
+  engine.setSettings('medium', 5);
+
+  engine.setPlayerTeam(2);
+  engine.setBotConfig(0, { difficulty: 'hard', startEconLevel: 2, team: 1 });
+  engine.setBotConfig(1, { difficulty: 'easy', startEconLevel: 4, team: 3 });
+
+  const initialBotCoords = engine.hqs
+    .filter((h) => h.faction !== 'player')
+    .map((h) => ({ faction: h.faction, x: h.x, y: h.y }));
+
+  // Switch FFA -> Team -> Observer -> FFA
+  engine.setBattleMode('team');
+  assert.equal(engine.playerTeam, 2);
+  assert.equal(engine.botConfigs[0].difficulty, 'hard');
+  assert.equal(engine.botConfigs[0].startEconLevel, 2);
+  assert.equal(engine.botConfigs[1].startEconLevel, 4);
+  const teamBotCoords = engine.hqs
+    .filter((h) => h.faction !== 'player')
+    .map((h) => ({ faction: h.faction, x: h.x, y: h.y }));
+  assert.deepEqual(teamBotCoords, initialBotCoords);
+
+  engine.setBattleMode('observer');
+  assert.equal(engine.getHudSnapshot().maxBots, 12);
+  assert.equal(engine.botCount, 5);
+  const observerBotCoords = engine.hqs
+    .filter((h) => h.faction !== 'player')
+    .map((h) => ({ faction: h.faction, x: h.x, y: h.y }));
+  assert.deepEqual(observerBotCoords, initialBotCoords);
+
+  // Fill all 12 bot slots on size 7 observer map and verify game starts with 12 distinct HQs
+  engine.setSettings('medium', 12);
+  assert.equal(engine.botCount, 12);
+  assert.equal(engine.hqs.length, 12);
+  engine.startGame();
+  assert.equal(engine.phase, 'playing');
+  assert.equal(engine.hqs.length, 12);
+
+  // Switching back to FFA preserves configs and clamps botCount to FFA max (11)
+  engine.returnToMenu();
+  engine.setBattleMode('ffa');
+  assert.equal(engine.getHudSnapshot().maxBots, 11);
+  assert.equal(engine.botCount, 11);
+  assert.equal(engine.botConfigs[0].difficulty, 'hard');
+  assert.equal(engine.botConfigs[0].startEconLevel, 2);
+  assert.equal(engine.botConfigs[1].startEconLevel, 4);
+});
+
+test('Hotkey hints toggle emits synced feedback nonce and ignores observer mode during combat', () => {
+  const engine = new GameEngine();
+  engine.regenerateMap(314);
+  engine.startGame();
+
+  const s0 = engine.getHudSnapshot();
+  assert.equal(s0.showHotkeyHints, true);
+  assert.equal(s0.lastHotkeyHintsFeedback, null);
+
+  engine.toggleHotkeyHints();
+  const s1 = engine.getHudSnapshot();
+  assert.equal(s1.showHotkeyHints, false);
+  assert.deepEqual(s1.lastHotkeyHintsFeedback, { enabled: false, nonce: 1 });
+
+  engine.toggleHotkeyHints();
+  const s2 = engine.getHudSnapshot();
+  assert.equal(s2.showHotkeyHints, true);
+  assert.deepEqual(s2.lastHotkeyHintsFeedback, { enabled: true, nonce: 2 });
+
+  // Observer match ignores toggleHotkeyHints
+  const obs = new GameEngine();
+  obs.regenerateMap(314);
+  obs.setBattleMode('observer');
+  obs.setSettings('medium', 2);
+  obs.startGame();
+  obs.toggleHotkeyHints();
+  assert.equal(obs.getHudSnapshot().lastHotkeyHintsFeedback, null);
+});
+
+test('HQ auto-upgrade toggles, levels up automatically when gold is sufficient, turns off at level 6, and respects default setting', () => {
+  const engine = new GameEngine();
+  engine.regenerateMap(909);
+  engine.setDefaultAutoUpgradeHq(true);
+  assert.equal(engine.getHudSnapshot().defaultAutoUpgradeHq, true);
+
+  engine.startGame();
+  assert.equal(engine.getHudSnapshot().autoUpgradeHq, true);
+  assert.equal(engine.getHudSnapshot().econLevel, 0);
+
+  // Give plenty of gold and advance one frame -> upgrades automatically once when affordable
+  engine.economy.gold = 100;
+  engine.update(0.05);
+  assert.equal(engine.getHudSnapshot().econLevel, 1);
+  assert.equal(engine.getHudSnapshot().autoUpgradeHq, true);
+
+  // Max out HQ via auto-upgrade -> autoUpgradeHq must turn OFF at level 6 (econLevel === 5)
+  engine.economy.econLevel = 4;
+  engine.economy.gold = 999;
+  engine.update(0.05);
+  const maxed = engine.getHudSnapshot();
+  assert.equal(maxed.econLevel, 5);
+  assert.equal(maxed.autoUpgradeHq, false);
+  assert.equal(maxed.lastAutoUpgradeFeedback?.reason, 'maxed');
+  assert.equal(maxed.lastAutoUpgradeFeedback?.enabled, false);
+
+  // Cannot re-enable once at level 6
+  engine.toggleAutoUpgradeHq();
+  assert.equal(engine.getHudSnapshot().autoUpgradeHq, false);
+
+  // New match respects defaultAutoUpgradeHq = false
+  engine.returnToMenu();
+  engine.setDefaultAutoUpgradeHq(false);
+  engine.startGame();
+  assert.equal(engine.getHudSnapshot().autoUpgradeHq, false);
+
+  engine.toggleAutoUpgradeHq();
+  assert.equal(engine.getHudSnapshot().autoUpgradeHq, true);
+  assert.equal(engine.getHudSnapshot().lastAutoUpgradeFeedback?.reason, 'toggle');
+});
+
+test('offscreen player HQ damage triggers double-flash nonce and critical chat/notice alert while onscreen only marks HQ under attack', () => {
+  const engine = new GameEngine();
+  engine.silentCombat = true;
+  engine.regenerateMap(404);
+  engine.setSettings('medium', 1);
+  engine.startGame();
+  engine.units = [];
+  engine.buildings = [];
+  engine.notices = [];
+  engine.chatHistory = [];
+
+  const playerHq = engine.hqs.find((h) => h.faction === 'player')!;
+  const enemyHq = engine.hqs.find((h) => h.faction === 'bot_0')!;
+  engine.viewport = { width: 800, height: 600 };
+  engine.camera.zoom = 1.0;
+
+  // Place an enemy tank in attack range of player HQ
+  engine.units.push({
+    id: 'hq_siege_tank',
+    specId: 'veh_heavy_tank',
+    faction: 'bot_0',
+    x: playerHq.x + 120,
+    y: playerHq.y,
+    vx: 0,
+    vy: 0,
+    angle: Math.PI,
+    hp: 999,
+    maxHp: 999,
+    reloadTimer: 0,
+    order: 'attack_hq',
+    stance: 'hold',
+    targetPos: { x: playerHq.x, y: playerHq.y },
+    targetEntityId: playerHq.id,
+    boardedInId: null,
+    passengers: [],
+    squadId: null,
+    hitFlash: 0,
+    walkPhase: 0,
+  });
+
+  // 1) Camera centered directly on player HQ -> onscreen damage does NOT fire offscreen alert nonce
+  engine.jumpCameraTo(playerHq.x, playerHq.y);
+  const startHp = playerHq.hp;
+  for (let i = 0; i < 20 && playerHq.hp === startHp; i++) {
+    engine.update(0.05);
+  }
+  assert.ok(playerHq.hp < startHp, 'Enemy tank should damage player HQ');
+  let snap = engine.getHudSnapshot();
+  assert.equal(snap.playerHqUnderAttack, true);
+  assert.equal(snap.playerHqOffscreenAlertNonce, 0);
+
+  // 2) Move camera far away to enemy HQ -> next HQ hit fires offscreen alert nonce + critical alert
+  engine.jumpCameraTo(enemyHq.x, enemyHq.y);
+  const hpBeforeOffscreen = playerHq.hp;
+  for (let i = 0; i < 60 && playerHq.hp === hpBeforeOffscreen; i++) {
+    engine.update(0.05);
+  }
+  assert.ok(playerHq.hp < hpBeforeOffscreen, 'Enemy tank should hit HQ again while camera is away');
+  snap = engine.getHudSnapshot();
+  assert.equal(snap.playerHqUnderAttack, true);
+  assert.equal(snap.playerHqOffscreenAlertNonce, 1);
+  assert.ok(
+    snap.chatHistory.some((c) => c.category === 'alert' && c.tone === 'critical'),
+    'Expected offscreen HQ damage to log critical alert in chatHistory'
+  );
+});
+
+test('smooth observer camera glides position and zoom across update frames and yields to manual pan', () => {
+  const engine = new GameEngine();
+  engine.silentCombat = true;
+  engine.setBattleMode('observer');
+  engine.setSettings('medium', 2);
+  engine.startGame();
+
+  const bot1Hq = engine.hqs.find((h) => h.faction === 'bot_1')!;
+  engine.jumpCameraTo(engine.map.islandCenter.x, engine.map.islandCenter.y);
+  engine.camera.zoom = 0.5;
+  const startX = engine.camera.x;
+  const startZoom = engine.camera.zoom;
+
+  engine.focusHq('bot_1', true);
+  // Does not teleport immediately
+  assert.equal(engine.camera.x, startX);
+  assert.equal(engine.camera.zoom, startZoom);
+
+  // Mid-glide after a few frames: partially moved toward target
+  for (let i = 0; i < 4; i++) {
+    engine.update(0.016);
+  }
+  const midZoom = engine.camera.zoom;
+  const expectedZoom = engine.mapSize >= 4 ? 0.72 : 0.85;
+  assert.ok(midZoom > startZoom && midZoom < expectedZoom, `Expected mid-glide zoom between ${startZoom} and ${expectedZoom}, got ${midZoom}`);
+
+  // Finishes gliding smoothly toward bot1Hq and expectedZoom
+  for (let i = 0; i < 60; i++) {
+    engine.update(0.016);
+  }
+  assert.ok(Math.hypot(engine.camera.x - bot1Hq.x, engine.camera.y - bot1Hq.y) < 12);
+  assert.ok(Math.abs(engine.camera.zoom - expectedZoom) < 0.05);
+
+  // Manual pan cancels active smooth glide toward island center
+  engine.centerOnHq(true);
+  engine.keysHeld.add('KeyD');
+  engine.update(0.1);
+  engine.keysHeld.delete('KeyD');
+  const afterPanX = engine.camera.x;
+  engine.update(0.2);
+  assert.equal(engine.camera.x, afterPanX, 'Camera should stay put once manual pan cancels glide');
+});
+
+test('pausing via togglePause or tactical Space zeros shake offset and preserves remaining shakeTrauma until resume', () => {
+  const engine = new GameEngine();
+  engine.silentCombat = true;
+  engine.startGame();
+
+  engine.shakeTrauma = 0.85;
+  const activeOffset = engine.getCameraShakeOffset();
+  assert.ok(Math.abs(activeOffset.x) > 0 || Math.abs(activeOffset.y) > 0 || engine.shakeTrauma > 0);
+
+  // Tactical speed pause (Space -> gameSpeed === 0)
+  engine.toggleSpeedPause();
+  assert.equal(engine.gameSpeed, 0);
+  assert.deepEqual(engine.getCameraShakeOffset(), { x: 0, y: 0 });
+  engine.update(0.5);
+  assert.equal(engine.shakeTrauma, 0.85);
+
+  // Unpause tactical speed -> shake resumes and decays
+  engine.toggleSpeedPause();
+  assert.ok(engine.gameSpeed > 0);
+
+  // Full modal pause (Esc / P)
+  engine.togglePause();
+  assert.equal(engine.phase, 'paused');
+  assert.deepEqual(engine.getCameraShakeOffset(), { x: 0, y: 0 });
+  const traumaAtPause = engine.shakeTrauma;
+  engine.update(0.5);
+  assert.equal(engine.shakeTrauma, traumaAtPause);
+
+  // Resume -> decays to 0 over time
+  engine.togglePause();
+  for (let i = 0; i < 60; i++) {
+    engine.update(0.05);
+  }
+  assert.equal(engine.shakeTrauma, 0);
+});
+
+test('per-participant and per-team economySpeed scale player and AI income independently', () => {
+  const engine = new GameEngine();
+  engine.silentCombat = true;
+  engine.setSettings('medium', 2);
+  engine.setBattleMode('team');
+  engine.setPlayerTeam(1);
+  engine.setBotConfig(0, { team: 1 });
+  engine.setBotConfig(1, { team: 2 });
+
+  // Team 1 (player + bot_0) at 2.0x, Team 2 (bot_1) at 0.5x
+  engine.setEconomySpeedForTeam(1, 2);
+  engine.setEconomySpeedForTeam(2, 0.5);
+  // Override player individually to 2.5x while bot_0 remains 2.0x
+  engine.setPlayerConfig({ economySpeed: 2.5 });
+  engine.startGame();
+
+  const snap = engine.getHudSnapshot();
+  assert.equal(snap.playerEconomySpeed, 2.5);
+  // Base tier 0 income is 1 -> 1 * 2.5 = 2.5
+  assert.equal(snap.incomePerSec, 2.5);
+
+  const bot0 = engine.bots.find((b) => b.faction === 'bot_0')!;
+  const bot1 = engine.bots.find((b) => b.faction === 'bot_1')!;
+  assert.equal(bot0.economySpeed, 2);
+  assert.equal(bot1.economySpeed, 0.5);
+
+  // Confirm gold accumulation rate scales by each participant's speed over 1s
+  const pGold0 = engine.economy.gold;
+  const b0Gold0 = bot0.economy.gold;
+  const b1Gold0 = bot1.economy.gold;
+  for (let i = 0; i < 20; i++) {
+    engine.update(0.05);
+  }
+  const pDelta = engine.economy.gold - pGold0;
+  const b0Delta = bot0.economy.gold - b0Gold0;
+  const b1Delta = bot1.economy.gold - b1Gold0;
+  assert.ok(pDelta > b0Delta && b0Delta > b1Delta, `Expected p(${pDelta}) > b0(${b0Delta}) > b1(${b1Delta})`);
+});
+
+
+
 
 
 

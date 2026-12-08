@@ -723,3 +723,95 @@ test('observer Team mode enforces 2+ teams, prevents friendly fire between allie
   assert.equal(engine.stats.winningTeam, 1);
 });
 
+test('hard and extreme AI bots deploy perimeter patrols with AA and air interceptors around their HQ', () => {
+  const map = generateIslandMap(606060, 3, 1);
+  const bots = createBotCommanders(1, 'extreme', false, []);
+  const bot = bots[0];
+  bot.microTimer = 0;
+
+  const hqs = [
+    {
+      id: 'hq_player',
+      faction: 'player' as const,
+      name: 'Player',
+      color: '#1D4ED8',
+      x: map.hqPositions[0].x,
+      y: map.hqPositions[0].y,
+      hp: 1600,
+      maxHp: 1600,
+      radius: 44,
+      territoryRadius: 390,
+      econLevel: 0 as const,
+      designVariant: 0 as const,
+      turretAngle: 0,
+      turretReloadTimer: 0,
+      destroyed: false,
+      hitFlash: 0,
+    },
+    {
+      id: 'hq_bot_0',
+      faction: 'bot_0' as const,
+      name: 'Bot 1',
+      color: '#DC2626',
+      x: map.hqPositions[1].x,
+      y: map.hqPositions[1].y,
+      hp: 1600,
+      maxHp: 1600,
+      radius: 44,
+      territoryRadius: 390,
+      econLevel: 0 as const,
+      designVariant: 1 as const,
+      turretAngle: 0,
+      turretReloadTimer: 0,
+      destroyed: false,
+      hitFlash: 0,
+    },
+  ];
+
+  const botAa = makeUnit('bot_aa', 'veh_aa_truck', 'bot_0', hqs[1].x + 55, hqs[1].y);
+  const botFighter = makeUnit('bot_ftr', 'air_fighter', 'bot_0', hqs[1].x - 55, hqs[1].y);
+  const patrolOrders: { unitId: string; waypoints: number }[] = [];
+
+  updateBotCommanders(
+    bots,
+    0.1,
+    map,
+    hqs,
+    [botAa, botFighter],
+    [],
+    {
+      spawnUnit: () => null,
+      placeBuilding: () => null,
+      orderMoveSlots: () => {},
+      orderAttackMove: () => {},
+      orderAttackUnit: () => {},
+      orderAttackBuilding: () => {},
+      orderAttackHq: () => {},
+      orderGarrison: () => {},
+      orderBoard: () => {},
+      orderUnload: () => {},
+      orderRepairUnit: () => {},
+      orderRepairBuilding: () => {},
+      orderRepairHq: () => {},
+      orderDockDepot: () => {},
+      orderPatrol: (list, route) => {
+        for (const u of list) {
+          u.order = 'patrol';
+          u.patrolRoute = route;
+          patrolOrders.push({ unitId: u.id, waypoints: route.length });
+        }
+      },
+    }
+  );
+
+  assert.ok(
+    patrolOrders.some((p) => p.unitId === 'bot_aa' && p.waypoints >= 2),
+    'Extreme AI should assign perimeter patrol route to idle base AA unit'
+  );
+  assert.ok(
+    patrolOrders.some((p) => p.unitId === 'bot_ftr' && p.waypoints >= 2),
+    'Extreme AI should assign perimeter patrol route to idle air interceptor'
+  );
+});
+
+
