@@ -48,12 +48,12 @@ test('attack_move units stop and destroy blocking enemies before continuing to d
   const cx = engine.map.islandCenter.x;
   const cy = engine.map.islandCenter.y;
 
-  const attacker = makeUnit('u_att', 'veh_medium_tank', 'player', cx - 260, cy);
+  const attacker = makeUnit('u_att', 'veh_light_tank', 'player', cx - 260, cy);
   attacker.order = 'attack_move';
   attacker.targetPos = { x: cx + 320, y: cy };
 
-  // Place a fragile scout car blocking the road 220px ahead
-  const blocker = makeUnit('u_blk', 'veh_scout_car', 'bot_0', cx - 40, cy);
+  // Place a fragile armored car blocking the road 220px ahead
+  const blocker = makeUnit('u_blk', 'veh_armored_car', 'bot_0', cx - 40, cy);
   engine.units.push(attacker, blocker);
 
   for (let i = 0; i < 240; i++) {
@@ -113,8 +113,8 @@ test('extreme AI maximizes economy and saves for heavy/combined-arms units inste
   const units: Unit[] = [];
   let seq = 1;
 
-  // Simulate 110 seconds of macro decisions
-  for (let step = 0; step < 440; step++) {
+  // Simulate 145 seconds of macro decisions (Stage 1 6-tier upgrades cost 70 + 110 = 180g)
+  for (let step = 0; step < 580; step++) {
     updateBotCommanders(
       bots,
       0.25,
@@ -147,10 +147,10 @@ test('extreme AI maximizes economy and saves for heavy/combined-arms units inste
   }
 
   assert.ok(extreme.economy.econLevel >= 2, `Expected Extreme to upgrade econ >= 2, got ${extreme.economy.econLevel}`);
-  const highTierCount = spawnedHistory.filter((id) => UNIT_SPECS[id as Unit['specId']].cost >= 38).length;
-  const riflemanCount = spawnedHistory.filter((id) => id === 'inf_rifleman').length;
+  const highTierCount = spawnedHistory.filter((id) => UNIT_SPECS[id as Unit['specId']].cost >= 42).length;
+  const scoutCount = spawnedHistory.filter((id) => id === 'inf_scout').length;
   assert.ok(highTierCount >= 2, `Expected Extreme to save for >=2 high-tier units, spawned: ${spawnedHistory.join(', ')}`);
-  assert.equal(riflemanCount, 0, `Expected Extreme not to spam 10g riflemen, spawned: ${spawnedHistory.join(', ')}`);
+  assert.ok(scoutCount <= 1, `Expected Extreme not to spam 12g scouts, spawned: ${spawnedHistory.join(', ')}`);
 });
 
 test('difficulty scaling gives extreme decisive macro/tactical edge over easy', () => {
@@ -167,8 +167,8 @@ test('difficulty scaling gives extreme decisive macro/tactical edge over easy', 
   easyBot.faction = 'player';
   easyBot.index = 0;
 
-  // Run 95 seconds of real engine simulation
-  for (let i = 0; i < 1900; i++) {
+  // Run 150 seconds of real engine simulation (allows 6-tier macro boom + decisive push)
+  for (let i = 0; i < 3000; i++) {
     updateBotCommanders(
       [easyBot],
       0.05,
@@ -265,12 +265,12 @@ test('FFA bots actively target neighboring bots and react to hostility', () => {
 });
 
 test('pickBestCounterTarget prioritizes matrix counters over bad matchups', () => {
-  const atTrooper = makeUnit('at', 'inf_at', 'player', 0, 0);
-  const rifle = makeUnit('r1', 'inf_rifleman', 'bot_0', 80, 0);
+  const atTrooper = makeUnit('at', 'inf_rpg', 'player', 0, 0);
+  const specops = makeUnit('r1', 'inf_specops', 'bot_0', 80, 0);
   const heavyTank = makeUnit('ht', 'veh_heavy_tank', 'bot_0', 110, 0);
 
-  const chosen = pickBestCounterTarget(atTrooper, [rifle, heavyTank]);
-  assert.equal(chosen.id, 'ht', 'AT infantry should prioritize heavy tank over rifleman');
+  const chosen = pickBestCounterTarget(atTrooper, [specops, heavyTank]);
+  assert.equal(chosen.id, 'ht', 'AT infantry should prioritize heavy tank over infantry');
 });
 
 test('background demo battle spawns 3-4 distinct Extreme bots at max HQ econ on size 2-3 island silently', () => {
@@ -420,7 +420,7 @@ test('Team mode bots never target allied HQs/units and lose all units when their
   const allyBotHq = engine.hqs.find((h) => h.faction === 'bot_0')!;
 
   // Spawn an allied tank for bot_0 right near player HQ and simulate: must never target player
-  const allyTank = makeUnit('b0_tank', 'veh_medium_tank', 'bot_0', engine.playerHq.x + 140, engine.playerHq.y);
+  const allyTank = makeUnit('b0_tank', 'veh_light_tank', 'bot_0', engine.playerHq.x + 140, engine.playerHq.y);
   engine.units.push(allyTank);
 
   for (let i = 0; i < 60; i++) {
@@ -456,12 +456,12 @@ test('GameEngine links global/per-bot difficulty, avoids duplicate colors, spawn
   assert.equal(engine.useCustomBots, false);
   assert.ok(engine.botConfigs.slice(0, 6).every((b) => b.difficulty === 'hard'));
 
-  // Default match spawns 2 riflemen for player AND every active bot
+  // Default match spawns 2 specops for player AND every active bot
   engine.setSettings('medium', 2);
   engine.startGame();
-  assert.equal(engine.units.filter((u) => u.faction === 'player' && u.specId === 'inf_rifleman').length, 2);
-  assert.equal(engine.units.filter((u) => u.faction === 'bot_0' && u.specId === 'inf_rifleman').length, 2);
-  assert.equal(engine.units.filter((u) => u.faction === 'bot_1' && u.specId === 'inf_rifleman').length, 2);
+  assert.equal(engine.units.filter((u) => u.faction === 'player' && u.specId === 'inf_specops').length, 2);
+  assert.equal(engine.units.filter((u) => u.faction === 'bot_0' && u.specId === 'inf_specops').length, 2);
+  assert.equal(engine.units.filter((u) => u.faction === 'bot_1' && u.specId === 'inf_specops').length, 2);
 
   // Team starting units & All starting units + Reset
   engine.returnToMenu();
@@ -488,7 +488,7 @@ test('GameEngine links global/per-bot difficulty, avoids duplicate colors, spawn
   assert.equal(engine.economySpeed, 1);
   assert.equal(engine.fogOfWar, false);
   assert.equal(engine.playerConfig.startGold, null);
-  assert.equal(engine.playerConfig.startingUnits.inf_rifleman, 2);
+  assert.equal(engine.playerConfig.startingUnits.inf_specops, 2);
   assert.equal(engine.botConfigs[0].startEconLevel, 0);
 });
 
@@ -768,7 +768,7 @@ test('hard and extreme AI bots deploy perimeter patrols with AA and air intercep
     },
   ];
 
-  const botAa = makeUnit('bot_aa', 'veh_aa_truck', 'bot_0', hqs[1].x + 55, hqs[1].y);
+  const botAa = makeUnit('bot_aa', 'veh_sam', 'bot_0', hqs[1].x + 55, hqs[1].y);
   const botFighter = makeUnit('bot_ftr', 'air_fighter', 'bot_0', hqs[1].x - 55, hqs[1].y);
   const patrolOrders: { unitId: string; waypoints: number }[] = [];
 

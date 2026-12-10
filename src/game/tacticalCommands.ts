@@ -178,6 +178,8 @@ export interface TacticalAreaTarget {
   x: number;
   y: number;
   armorClass: ArmorClass;
+  isAir: boolean;
+  skyAltitude?: import('./types').SkyAltitude;
   dist: number;
 }
 
@@ -208,6 +210,8 @@ export function collectHostileTargetsInArea(
         x: u.x,
         y: u.y,
         armorClass: spec.armorClass,
+        isAir: spec.category === 'air',
+        skyAltitude: spec.skyAltitude,
         dist: distance(refPoint.x, refPoint.y, u.x, u.y),
       });
     }
@@ -224,7 +228,8 @@ export function collectHostileTargetsInArea(
         faction: b.faction,
         x: b.x,
         y: b.y,
-        armorClass: 'heavy',
+        armorClass: 'fortification',
+        isAir: false,
         dist: distance(refPoint.x, refPoint.y, b.x, b.y),
       });
     }
@@ -241,7 +246,8 @@ export function collectHostileTargetsInArea(
         faction: h.faction,
         x: h.x,
         y: h.y,
-        armorClass: 'heavy',
+        armorClass: 'fortification',
+        isAir: false,
         dist: distance(refPoint.x, refPoint.y, h.x, h.y),
       });
     }
@@ -260,11 +266,12 @@ export interface StructuredAttackStep {
 export function buildStructuredAttackChain(
   targetDomain: TargetDomain,
   sortedTargets: TacticalAreaTarget[],
-  maxSteps = 24
+  maxSteps = 24,
+  allowedAltitudes?: import('./types').SkyAltitude[]
 ): StructuredAttackStep[] {
   const steps: StructuredAttackStep[] = [];
   for (const t of sortedTargets) {
-    if (!canTargetDomain(targetDomain, t.armorClass)) continue;
+    if (!canTargetDomain(targetDomain, t.isAir, allowedAltitudes, t.skyAltitude)) continue;
     steps.push({
       order: t.order,
       targetPos: { x: t.x, y: t.y },

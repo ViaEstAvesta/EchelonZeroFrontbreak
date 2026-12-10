@@ -6,6 +6,11 @@ import {
 } from './catalog';
 import { distance } from './mapGen';
 import {
+  canPlaceBuildingInTerritory,
+  getEffectiveHqTerritoryRadius,
+  isPointInContestedTerritory,
+} from './territory';
+import {
   ArmorClass,
   BattleMode,
   BotConfig,
@@ -19,10 +24,13 @@ import {
   MapData,
   ObserverBattleFormat,
   Obstacle,
+  SkyAltitude,
   TargetDomain,
   TeamId,
   Unit,
+  UnitSpec,
   Vec2,
+  WeaponSpec,
 } from './types';
 
 export function areFactionsHostile(
@@ -88,12 +96,76 @@ export interface DamageModifiers {
   attackerOnPlateau?: boolean;
   targetOnPlateau?: boolean;
   nearDepot?: boolean;
+  isAirTarget?: boolean;
+  targetAltitude?: SkyAltitude;
+  altitudeDamageMult?: Partial<Record<SkyAltitude, number>>;
+  underConstruction?: boolean;
+  hqArmorMult?: number;
+  targetIsSignaler?: boolean;
+  signalerDamageMult?: number;
+  fortificationDamageMult?: number;
 }
 
-export function canTargetDomain(domain: TargetDomain, targetArmor: ArmorClass): boolean {
-  if (domain === 'both') return true;
-  if (domain === 'air') return targetArmor === 'air';
-  return targetArmor !== 'air';
+export function canTargetDomain(
+  domain: TargetDomain,
+  targetIsAirOrLegacy: boolean | ArmorClass | 'air',
+  allowedAltitudes?: SkyAltitude[],
+  targetAltitude?: SkyAltitude
+): boolean {
+  const isAir =
+    typeof targetIsAirOrLegacy === 'boolean'
+      ? targetIsAirOrLegacy
+      : targetIsAirOrLegacy === 'air';
+
+  if (domain === 'ground') return !isAir;
+
+  if (isAir) {
+    if (allowedAltitudes && allowedAltitudes.length > 0 && targetAltitude) {
+      return allowedAltitudes.includes(targetAltitude);
+    }
+    return true;
+  }
+
+  return domain === 'both';
+}
+
+export function getUnitWeapons(spec: UnitSpec): WeaponSpec[] {
+  if (spec.weapons && spec.weapons.length > 0) {
+    return spec.weapons;
+  }
+  return [
+    {
+      id: `${spec.id}_main`,
+      name: spec.shortName,
+      damage: spec.damage,
+      damageType: spec.damageType,
+      targetDomain: spec.targetDomain,
+      targetAltitudes: spec.targetAltitudes,
+      altitudeDamageMult: spec.altitudeDamageMult,
+      range: spec.range,
+      reloadTime: spec.reloadTime,
+      splashRadius: spec.splashRadius,
+      arcing: spec.arcing,
+      ignoresCover: spec.ignoresCover,
+      projectileSpeed: spec.projectileSpeed,
+      projectileKind: spec.projectileKind,
+      isInterceptableMissile: spec.isInterceptableMissile,
+      burstCount: spec.burstCount,
+      burstInterval: spec.burstInterval,
+      proxyBoosted: spec.proxyBoosted,
+    },
+  ];
+}
+
+export function canUnitTargetSpec(attacker: UnitSpec, target: UnitSpec): boolean {
+  const isAir = target.category === 'air';
+  const targetAlt = target.skyAltitude;
+  for (const w of getUnitWeapons(attacker)) {
+    if (canTargetDomain(w.targetDomain, isAir, w.targetAltitudes, targetAlt)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function calculateDamage(
@@ -104,6 +176,15 @@ export function calculateDamage(
 ): number {
   const typeMult = DAMAGE_MATRIX[damageType][targetArmor] ?? 1;
   let dmg = baseDamage * typeMult;
+
+  if (mods.isAirTarget) {
+    if (damageType === 'aa') {
+      dmg *= 1.95;
+    }
+    if (mods.targetAltitude && mods.altitudeDamageMult?.[mods.targetAltitude] !== undefined) {
+      dmg *= mods.altitudeDamageMult[mods.targetAltitude]!;
+    }
+  }
 
   // Elevation advantage: shooting downhill gives +18% damage, uphill -12%
   if (mods.attackerOnPlateau && !mods.targetOnPlateau) {
@@ -122,8 +203,26 @@ export function calculateDamage(
   }
 
   // Repair depot armor aura for vehicles
-  if (mods.nearDepot && (targetArmor === 'light' || targetArmor === 'heavy')) {
+  if (mods.nearDepot && !mods.isAirTarget && (targetArmor === 'light' || targetArmor === 'heavy')) {
     dmg *= 0.8;
+  }
+
+  // Under-construction vulnerability (+45% damage)
+  if (mods.underConstruction) {
+    dmg *= 1.45;
+  }
+
+  // HQ Citadel armor reduction
+  if (mods.hqArmorMult !== undefined) {
+    dmg *= mods.hqArmorMult;
+  }
+
+  // Saboteur bonus vs signalers & C4 bonus vs fortifications
+  if (mods.targetIsSignaler && mods.signalerDamageMult) {
+    dmg *= mods.signalerDamageMult;
+  }
+  if (targetArmor === 'fortification' && mods.fortificationDamageMult) {
+    dmg *= mods.fortificationDamageMult;
   }
 
   return Math.max(1, Math.round(dmg));
@@ -166,19 +265,26 @@ export function isInsideTerritory(
   x: number,
   y: number,
   hq: Headquarter,
-  buildings: Building[]
+  buildings: Building[],
+  allHqs?: Headquarter[],
+  isHostile?: (a: Faction, b: Faction) => boolean
 ): boolean {
   if (hq.destroyed) return false;
-  if (distance(x, y, hq.x, hq.y) <= hq.territoryRadius) return true;
-  // Intact bunkers & repair depots extend forward buildable territory slightly
+  if (allHqs && allHqs.length > 1) {
+    return isPointInContestedTerritory(
+      x,
+      y,
+      hq.faction,
+      allHqs,
+      buildings,
+      isHostile ?? ((a, b) => a !== b)
+    );
+  }
+  if (distance(x, y, hq.x, hq.y) <= getEffectiveHqTerritoryRadius(hq)) return true;
   for (const b of buildings) {
-    if (
-      !b.isRuin &&
-      b.faction === hq.faction &&
-      b.hp > 0 &&
-      (b.type === 'bunker' || b.type === 'repair_depot')
-    ) {
-      if (distance(x, y, b.x, b.y) <= 130) return true;
+    if (!b.isRuin && !b.underConstruction && b.faction === hq.faction && b.hp > 0) {
+      const bonus = BUILDING_SPECS[b.type]?.territoryRadiusBonus ?? 0;
+      if (bonus > 0 && distance(x, y, b.x, b.y) <= bonus) return true;
     }
   }
   return false;
@@ -191,30 +297,23 @@ export function canPlaceBuilding(
   x: number,
   y: number,
   radius: number,
-  isPointLand: (mx: number, my: number) => boolean
+  isPointLand: (mx: number, my: number) => boolean,
+  allHqs?: Headquarter[],
+  isHostile?: (a: Faction, b: Faction) => boolean,
+  buildingType?: Building['type']
 ): { ok: boolean; reason?: string } {
-  if (!isPointLand(x, y)) {
-    return { ok: false, reason: 'Можно строить только на суше острова' };
-  }
-  if (!isInsideTerritory(x, y, hq, buildings)) {
-    return { ok: false, reason: 'Строительство разрешено только внутри своей территории' };
-  }
-  if (distance(x, y, hq.x, hq.y) < hq.radius + radius + 24) {
-    return { ok: false, reason: 'Слишком близко к штабу' };
-  }
-  for (const b of buildings) {
-    if (b.hp > 0 && distance(x, y, b.x, b.y) < b.radius + radius + 10) {
-      return { ok: false, reason: 'Место занято другой постройкой' };
-    }
-  }
-  for (const obs of map.obstacles) {
-    if (obs.type === 'boulder' || obs.type === 'rock' || obs.type === 'tree') {
-      if (distance(x, y, obs.x, obs.y) < obs.radius + radius + 4) {
-        return { ok: false, reason: 'Мешает природное препятствие' };
-      }
-    }
-  }
-  return { ok: true };
+  return canPlaceBuildingInTerritory(
+    map,
+    hq,
+    allHqs ?? [hq],
+    buildings,
+    x,
+    y,
+    radius,
+    isPointLand,
+    isHostile ?? ((a, b) => a !== b),
+    buildingType
+  );
 }
 
 export function getCurrentFormationBaseAngle(units: Unit[], fallback = 0): number {
@@ -275,8 +374,9 @@ export function computeFormationPositions(
   const ordered = [...units].sort((a, b) => {
     const sa = UNIT_SPECS[a.specId];
     const sb = UNIT_SPECS[b.specId];
-    const rank = (c: ArmorClass) => (c === 'heavy' ? 0 : c === 'light' ? 1 : c === 'infantry' ? 2 : 3);
-    return rank(sa.armorClass) - rank(sb.armorClass);
+    const rank = (c: ArmorClass, isAir: boolean) =>
+      isAir ? 3 : c === 'heavy' ? 0 : c === 'light' ? 1 : 2;
+    return rank(sa.armorClass, sa.category === 'air') - rank(sb.armorClass, sb.category === 'air');
   });
 
   const n = ordered.length;
@@ -326,7 +426,6 @@ export function computeFormationPositions(
       row++;
     }
   } else {
-    // Dispersed (anti-artillery / anti-bomber spread)
     const spreadGap = gap * 1.65;
     const cols = Math.ceil(Math.sqrt(n));
     const rows = Math.ceil(n / cols);
@@ -351,7 +450,7 @@ export function isLineBlockedByObstacle(
   obstacles: Obstacle[],
   arcing: boolean
 ): boolean {
-  if (arcing) return false; // Artillery, mortars, AA missiles and bombs fly over obstacles
+  if (arcing) return false;
   const dx = bx - ax;
   const dy = by - ay;
   const lenSq = dx * dx + dy * dy;
@@ -365,6 +464,69 @@ export function isLineBlockedByObstacle(
     const d = Math.hypot(obs.x - px, obs.y - py);
     if (d < obs.radius * 0.85) return true;
   }
+  return false;
+}
+
+export interface DirectFireBlockOptions {
+  shooterBuildingId?: string | null;
+  targetBuildingId?: string | null;
+  isTargetAir?: boolean;
+  isShooterAir?: boolean;
+}
+
+/**
+ * Checks Line of Fire (`Линия огня`):
+ * Direct-fire ground shots are blocked by boulders AND intervening front fortifications/buildings
+ * (skipping the shooter's own garrison/adjacent cover and the target building itself).
+ * Arcing projectiles (mortars, artillery, rockets, grenades) and aircraft fly over!
+ */
+export function isDirectFireBlocked(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  obstacles: Obstacle[],
+  buildings: Building[],
+  arcing: boolean,
+  options: DirectFireBlockOptions = {}
+): boolean {
+  if (arcing || options.isTargetAir || options.isShooterAir) return false;
+  if (isLineBlockedByObstacle(ax, ay, bx, by, obstacles, false)) return true;
+
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1) return false;
+
+  for (const b of buildings) {
+    if (b.hp <= 0 || b.isRuin) continue;
+    if (options.targetBuildingId && b.id === options.targetBuildingId) continue;
+    if (options.shooterBuildingId && b.id === options.shooterBuildingId) continue;
+
+    // Only solid vertical structures block low-trajectory line of fire
+    const bSpec = BUILDING_SPECS[b.type];
+    const blocksFire =
+      bSpec.blocksVehicles ||
+      bSpec.blocksInfantry ||
+      b.type === 'bunker' ||
+      b.type === 'pillbox' ||
+      b.type === 'sam_turret' ||
+      b.type === 'at_turret';
+    if (!blocksFire) continue;
+
+    // Shooter firing immediately from behind adjacent cover doesn't block own shot
+    if (distance(ax, ay, b.x, b.y) <= b.radius + 26) continue;
+    // Target standing inside/tightly touching that building
+    if (distance(bx, by, b.x, b.y) <= b.radius + 14) continue;
+
+    const t = Math.max(0, Math.min(1, ((b.x - ax) * dx + (b.y - ay) * dy) / lenSq));
+    if (t <= 0.02 || t >= 0.98) continue;
+    const px = ax + t * dx;
+    const py = ay + t * dy;
+    const d = Math.hypot(b.x - px, b.y - py);
+    if (d < b.radius * 0.85) return true;
+  }
+
   return false;
 }
 
@@ -408,17 +570,9 @@ export function getBuildingCoverForUnit(
   }
   if (unit.boardedInId) {
     const b = buildings.find((item) => item.id === unit.boardedInId);
-    if (b && b.hp > 0 && !b.isRuin) {
+    if (b && b.hp > 0 && !b.isRuin && !b.underConstruction) {
       const bSpec = BUILDING_SPECS[b.type];
       return { coverBonus: bSpec.coverBonus, rangeBonus: bSpec.rangeBonus };
-    }
-  }
-  // Check nearby sandbags (own active sandbags OR neutral ruined sandbags)
-  for (const b of buildings) {
-    if (b.hp > 0 && b.type === 'sandbags' && (b.isRuin || b.faction === unit.faction)) {
-      if (distance(unit.x, unit.y, b.x, b.y) <= b.radius + 22) {
-        return { coverBonus: BUILDING_SPECS.sandbags.coverBonus, rangeBonus: 0 };
-      }
     }
   }
   return { coverBonus: 0, rangeBonus: 0 };

@@ -97,15 +97,15 @@ test('HQ selection RMB/Ctrl+RMB configures rally points and routes spawned playe
   assert.equal(engine.playerRallyPoints.all.length, 1);
   assert.equal(engine.playerRallyPoints.infantry.length, 2);
 
-  // Spawn 3 riflemen -> distributed sequentially across inf1, inf2, all
-  const batch = engine.trySpawnPlayerUnitBatch('inf_rifleman', 3);
+  // Spawn 3 specops -> distributed sequentially across inf1, inf2, all
+  const batch = engine.trySpawnPlayerUnitBatch('inf_specops', 3);
   assert.equal(batch.length, 3);
   assert.equal(batch[0].order, 'move');
   assert.equal(batch[1].order, 'move');
   assert.equal(batch[2].order, 'move');
 
   // Vehicle without vehicle-specific points routes to 'all'
-  const tank = engine.trySpawnPlayerUnit('veh_medium_tank');
+  const tank = engine.trySpawnPlayerUnit('veh_armored_car');
   assert.ok(tank);
   assert.equal(tank.order, 'move');
   assert.ok(Math.hypot((tank.targetPos?.x ?? 0) - pAll.x, (tank.targetPos?.y ?? 0) - pAll.y) < 30);
@@ -134,10 +134,10 @@ test('Alt+RMB drag with selected units never starts formation drag and chains ta
   assert.ok(enemyUnits.length >= 2);
   const nearEnemy = enemyUnits[0];
   const farEnemy = enemyUnits[1];
-  nearEnemy.specId = 'inf_rifleman';
+  nearEnemy.specId = 'inf_specops';
   nearEnemy.x = 720;
   nearEnemy.y = 600;
-  farEnemy.specId = 'veh_medium_tank';
+  farEnemy.specId = 'veh_light_tank';
   farEnemy.x = 830;
   farEnemy.y = 600;
 

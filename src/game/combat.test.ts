@@ -19,7 +19,7 @@ import { GameEngine } from './engine';
 import { generateIslandMap, isPointOnIsland } from './mapGen';
 import { Building, EconomyState, Headquarter, Unit } from './types';
 
-test('unit catalog strictly matches required category counts (6 infantry, 8 vehicles, 8 air)', () => {
+test('unit catalog strictly matches required category counts (12 infantry, 12 vehicles, 12 air, 12 buildings)', () => {
   const infantry = UNIT_LIST.filter((u) => u.category === 'infantry');
   const vehicles = UNIT_LIST.filter((u) => u.category === 'vehicle');
   const cars = vehicles.filter((u) => u.subType === 'car');
@@ -30,15 +30,22 @@ test('unit catalog strictly matches required category counts (6 infantry, 8 vehi
   const planes = air.filter((u) => u.subType === 'plane');
   const attackHelis = air.filter((u) => u.subType === 'attack_heli');
   const transportHelis = air.filter((u) => u.subType === 'transport_heli');
+  const supportPlanes = air.filter((u) => u.subType === 'support_plane');
+  const dropships = air.filter((u) => u.subType === 'dropship');
+  const gunships = air.filter((u) => u.subType === 'gunship');
 
-  assert.equal(infantry.length, 6);
-  assert.equal(cars.length, 2);
+  assert.equal(infantry.length, 12);
+  assert.equal(cars.length, 4);
   assert.equal(apcs.length, 2);
-  assert.equal(tanks.length, 4);
-  assert.equal(planes.length, 4);
-  assert.equal(attackHelis.length, 3);
+  assert.equal(tanks.length, 6);
+  assert.equal(air.length, 12);
+  assert.equal(planes.length, 5);
+  assert.equal(attackHelis.length, 2);
   assert.equal(transportHelis.length, 1);
-  assert.equal(BUILDING_LIST.length, 6);
+  assert.equal(supportPlanes.length, 2);
+  assert.equal(dropships.length, 1);
+  assert.equal(gunships.length, 1);
+  assert.equal(BUILDING_LIST.length, 12);
 });
 
 test('damage matrix enforces rock-paper-scissors armor resistances and cover bypass', () => {
@@ -46,7 +53,7 @@ test('damage matrix enforces rock-paper-scissors armor resistances and cover byp
   const rifleVsInf = calculateDamage(20, 'kinetic', 'infantry');
   assert.ok(rifleVsInf > rifleVsHeavy * 5);
 
-  const aaVsAir = calculateDamage(30, 'aa', 'air');
+  const aaVsAir = calculateDamage(30, 'aa', 'light', { isAirTarget: true });
   const aaVsHeavy = calculateDamage(30, 'aa', 'heavy');
   assert.ok(aaVsAir > aaVsHeavy * 6);
 
@@ -65,7 +72,7 @@ test('damage matrix enforces rock-paper-scissors armor resistances and cover byp
   assert.equal(canTargetDomain('both', 'air'), true);
 });
 
-test('economy progresses through all 6 levels (1..6 g/s and 100..300 gold cap)', () => {
+test('economy progresses through all 6 levels (2..12 g/s and 120..500 gold cap)', () => {
   let econ: EconomyState = {
     gold: 20,
     maxGold: ECONOMY_TIERS[0].maxGold,
@@ -76,16 +83,16 @@ test('economy progresses through all 6 levels (1..6 g/s and 100..300 gold cap)',
   };
 
   econ = advanceEconomy(econ, 150);
-  assert.equal(econ.gold, 100);
-  assert.equal(econ.maxGold, 100);
-  assert.equal(econ.incomePerSec, 1);
+  assert.equal(econ.gold, 120);
+  assert.equal(econ.maxGold, 120);
+  assert.equal(econ.incomePerSec, 2);
 
   const expected = [
-    { level: 1, income: 2, maxGold: 130 },
-    { level: 2, income: 3, maxGold: 150 },
-    { level: 3, income: 4, maxGold: 180 },
-    { level: 4, income: 5, maxGold: 230 },
-    { level: 5, income: 6, maxGold: 300 },
+    { level: 1, income: 3.5, maxGold: 175 },
+    { level: 2, income: 5.0, maxGold: 240 },
+    { level: 3, income: 7.0, maxGold: 320 },
+    { level: 4, income: 9.5, maxGold: 410 },
+    { level: 5, income: 12.0, maxGold: 500 },
   ];
 
   for (const step of expected) {
@@ -102,13 +109,13 @@ test('economy progresses through all 6 levels (1..6 g/s and 100..300 gold cap)',
   assert.equal(maxAttempt.upgraded, false);
 });
 
-test('HQ rooftop turret scales range and fire rate across levels while remaining weak, and HQs receive design variants', () => {
+test('HQ rooftop turret scales range and fire rate across levels while remaining light, and HQs receive design variants', () => {
   for (let lvl = 0; lvl < 5; lvl++) {
     const cur = getHqTurretStats(lvl as 0 | 1 | 2 | 3 | 4);
     const next = getHqTurretStats((lvl + 1) as 1 | 2 | 3 | 4 | 5);
     assert.ok(next.range > cur.range, `Expected range to increase from level ${lvl + 1} to ${lvl + 2}`);
     assert.ok(next.reload < cur.reload, `Expected reload to speed up from level ${lvl + 1} to ${lvl + 2}`);
-    assert.ok(cur.damage <= 8 && next.damage <= 8, 'HQ turret damage should remain weak even when upgraded');
+    assert.ok(cur.damage <= 15 && next.damage <= 15, 'HQ base turret damage should remain light');
   }
 
   const engine = new GameEngine();
@@ -127,7 +134,7 @@ test('HQ rooftop turret scales range and fire rate across levels while remaining
   engine.units = [];
   const enemy: Unit = {
     id: 'test_raider',
-    specId: 'inf_rifleman',
+    specId: 'inf_specops',
     faction: 'bot_0',
     x: engine.playerHq.x + 120,
     y: engine.playerHq.y,
@@ -183,13 +190,13 @@ test('building placement requires own territory and frees up ground when destroy
 
   const existing: Building = {
     id: 'b1',
-    type: 'trench',
+    type: 'bunker',
     faction: 'player',
     x: buildX,
     y: buildY,
-    hp: 200,
-    maxHp: 280,
-    radius: 20,
+    hp: 640,
+    maxHp: 640,
+    radius: 22,
     garrisonIds: [],
     reloadTimer: 0,
     turretAngle: 0,
@@ -210,7 +217,7 @@ test('FFA HQ destruction eliminates only the fallen bot faction while leaving pl
   const units: Unit[] = [
     {
       id: 'u_b0',
-      specId: 'inf_rifleman',
+      specId: 'inf_specops',
       faction: 'bot_0',
       x: 100,
       y: 100,
@@ -231,7 +238,7 @@ test('FFA HQ destruction eliminates only the fallen bot faction while leaving pl
     },
     {
       id: 'u_b1',
-      specId: 'veh_medium_tank',
+      specId: 'veh_light_tank',
       faction: 'bot_1',
       x: 300,
       y: 300,
@@ -299,33 +306,33 @@ test('FFA HQ destruction eliminates only the fallen bot faction while leaving pl
   assert.equal(buildings[0].hp, 500, 'Intact buildings turn into destructible neutral ruins with HP kept');
   assert.deepEqual(buildings[0].garrisonIds, []);
 
-  const ruinedSandbags: Building = {
-    id: 'sb1',
-    type: 'sandbags',
-    faction: 'bot_0',
+  const activeBunker: Building = {
+    id: 'b_active',
+    type: 'bunker',
+    faction: 'player',
     x: 215,
     y: 200,
-    hp: 180,
-    maxHp: 220,
-    radius: 16,
-    garrisonIds: [],
+    hp: 640,
+    maxHp: 640,
+    radius: 22,
+    garrisonIds: [units[2].id],
     reloadTimer: 0,
     turretAngle: 0,
     hitFlash: 0,
-    isRuin: true,
-    ruinFade: 1,
   };
   const rifle: Unit = {
     ...units[2],
-    specId: 'inf_rifleman',
-    x: 200,
+    specId: 'inf_specops',
+    x: 215,
     y: 200,
+    boardedInId: 'b_active',
   };
   assert.equal(
-    getBuildingCoverForUnit(rifle, [ruinedSandbags]).coverBonus > 0,
-    true,
-    'Neutral ruined sandbags must continue granting infantry cover'
+    getBuildingCoverForUnit(rifle, [activeBunker]).coverBonus,
+    0.65,
+    'Active garrisoned bunker must grant infantry cover'
   );
+  rifle.boardedInId = buildings[0].id;
   assert.equal(
     getBuildingCoverForUnit(rifle, buildings).coverBonus,
     0,
@@ -350,7 +357,7 @@ test('createBotCommanders supports 4 difficulties and per-bot individual overrid
 });
 
 test('formation computation produces distinct coordinates for every unit', () => {
-  const sampleUnits: Unit[] = ['inf_rifleman', 'inf_mg', 'veh_heavy_tank', 'veh_scout_car'].map(
+  const sampleUnits: Unit[] = ['inf_specops', 'inf_mg', 'veh_heavy_tank', 'veh_armored_car'].map(
     (specId, idx) => ({
       id: `u_${idx}`,
       specId: specId as Unit['specId'],
@@ -453,7 +460,7 @@ test('team helpers enforce hostility, minimum 2-team guard, and post-HQ unit sur
 
   const survivor: Unit = {
     id: 'surv_1',
-    specId: 'veh_medium_tank',
+    specId: 'veh_light_tank',
     faction: 'player',
     x: 250,
     y: 250,
@@ -508,7 +515,7 @@ test('GameEngine Team mode blocks single-team start, prevents allied targeting/s
 
   const playerArty: Unit = {
     id: 'u_arty',
-    specId: 'veh_siege_tank',
+    specId: 'veh_spg',
     faction: 'player',
     x: engine.playerHq.x + 120,
     y: engine.playerHq.y,
@@ -529,7 +536,7 @@ test('GameEngine Team mode blocks single-team start, prevents allied targeting/s
   };
   const allyRifle: Unit = {
     id: 'u_ally',
-    specId: 'inf_rifleman',
+    specId: 'inf_specops',
     faction: 'bot_0',
     x: engine.playerHq.x + 280,
     y: engine.playerHq.y,
@@ -550,7 +557,7 @@ test('GameEngine Team mode blocks single-team start, prevents allied targeting/s
   };
   const enemyRifle: Unit = {
     id: 'u_enemy',
-    specId: 'inf_aa',
+    specId: 'inf_manpads',
     faction: 'bot_1',
     x: engine.playerHq.x + 295,
     y: engine.playerHq.y,
@@ -679,20 +686,20 @@ test('advanceEconomy preserves custom starting gold above maxGold and GameEngine
   engine.setPlayerConfig({
     influenceScale: 1.5,
     startGold: 240,
-    startEconLevel: 3, // UI level 4 -> income 4 * 2 = 8/sec, maxGold 180
-    startingUnits: { inf_rifleman: 1 },
+    startEconLevel: 3, // UI level 4 -> income 7 * 2 = 14/sec, maxGold 320
+    startingUnits: { inf_specops: 1 },
   });
   engine.setBotConfig(0, {
     influenceScale: 0.65,
     startGold: 190,
-    startEconLevel: 4, // UI level 5 -> maxGold 230
+    startEconLevel: 4, // UI level 5 -> maxGold 410
   });
   engine.startGame();
 
   assert.equal(engine.economy.gold, 240);
   assert.equal(engine.economy.econLevel, 3);
-  assert.equal(engine.economy.maxGold, 180);
-  assert.equal(engine.economy.incomePerSec, 8);
+  assert.equal(engine.economy.maxGold, 320);
+  assert.equal(engine.economy.incomePerSec, 14);
   assert.ok(engine.playerHq.territoryRadius > 550, 'Player influenceScale 1.5 should expand buildable territory');
 
   const botHq = engine.getHq('bot_0')!;
@@ -700,14 +707,14 @@ test('advanceEconomy preserves custom starting gold above maxGold and GameEngine
   assert.equal(botHq.econLevel, 4);
   assert.equal(bot.economy.gold, 190);
   assert.equal(bot.economy.econLevel, 4);
-  assert.equal(bot.economy.maxGold, 230);
+  assert.equal(bot.economy.maxGold, 410);
   assert.ok(botHq.territoryRadius < 280, 'Bot influenceScale 0.65 should shrink buildable territory');
 
-  // Verify economySpeed persists across HQ upgrade (econLevel 3 -> 4 => base income 5 * 2 = 10/s)
+  // Verify economySpeed persists across HQ upgrade (econLevel 3 -> 4 => base income 9.5 * 2 = 19/s)
   const upgraded = engine.tryUpgradeEconomy();
   assert.equal(upgraded, true);
   assert.equal(engine.economy.econLevel, 4);
-  assert.equal(engine.economy.incomePerSec, 10);
+  assert.equal(engine.economy.incomePerSec, 19);
 
   // Check build placement honors custom expanded player territory (at an obstacle-free land spot near edge)
   const checkLand = (x: number, y: number) => isPointOnIsland(engine.map, x, y);
@@ -739,7 +746,7 @@ test('Ctrl waypoint queueing chains move orders and advances through queued poin
 
   const scout: Unit = {
     id: 'u_scout',
-    specId: 'veh_scout_car',
+    specId: 'veh_armored_car',
     faction: 'player',
     x: engine.playerHq.x,
     y: engine.playerHq.y,
@@ -801,7 +808,7 @@ test('StarCraft II 1-9 squad controls: single selects only, Ctrl overwrites, Shi
 
   const mkUnit = (id: string, offsetX: number, offsetY = 0): Unit => ({
     id,
-    specId: 'inf_rifleman',
+    specId: 'inf_specops',
     faction: 'player',
     x: engine.playerHq.x + offsetX,
     y: engine.playerHq.y + offsetY,
@@ -922,10 +929,10 @@ test('LMB double-click selects type, triple-click & tilde select entire army, an
     walkPhase: 0,
   });
 
-  const r1 = mkUnit('r1', 'inf_rifleman', engine.playerHq.x, engine.playerHq.y);
-  const r2 = mkUnit('r2', 'inf_rifleman', engine.playerHq.x + 260, engine.playerHq.y + 150);
-  const rBoarded = mkUnit('r_boarded', 'inf_rifleman', engine.playerHq.x + 100, engine.playerHq.y, 'apc_1');
-  const tank = mkUnit('t1', 'veh_medium_tank', engine.playerHq.x + 90, engine.playerHq.y);
+  const r1 = mkUnit('r1', 'inf_specops', engine.playerHq.x, engine.playerHq.y);
+  const r2 = mkUnit('r2', 'inf_specops', engine.playerHq.x + 260, engine.playerHq.y + 150);
+  const rBoarded = mkUnit('r_boarded', 'inf_specops', engine.playerHq.x + 100, engine.playerHq.y, 'apc_1');
+  const tank = mkUnit('t1', 'veh_light_tank', engine.playerHq.x + 90, engine.playerHq.y);
   engine.units.push(r1, r2, rBoarded, tank);
 
   const scr = engine.worldToScreen(r1.x, r1.y);
@@ -1027,7 +1034,7 @@ test('dock category hotkeys reset to page 0 on switch, cycle forward on repeat, 
   engine.setPlayerConfig({
     influenceScale: 1,
     startGold: 220,
-    startEconLevel: 0,
+    startEconLevel: 2,
     startingUnits: {},
   });
   engine.regenerateMap(2468);
@@ -1037,15 +1044,17 @@ test('dock category hotkeys reset to page 0 on switch, cycle forward on repeat, 
 
   assert.equal(engine.dockTab, 'infantry');
   assert.equal(engine.dockPage, 0);
-  assert.equal(engine.getDockTotalPages('infantry'), 1);
+  assert.equal(engine.getDockTotalPages('infantry'), 2);
   assert.equal(engine.getDockTotalPages('vehicle'), 2);
   assert.equal(engine.getDockTotalPages('air'), 2);
-  assert.equal(engine.getDockTotalPages('build'), 1);
+  assert.equal(engine.getDockTotalPages('build'), 2);
 
-  // Single-page tab ignores repeat cycle & stepDockPage
-  engine.handleCategoryTab('infantry', true);
+  // Two-page 'build' tab toggles between page 0 and page 1 on repeat & stepDockPage
+  engine.handleCategoryTab('build', true);
   assert.equal(engine.dockPage, 0);
   engine.stepDockPage(1);
+  assert.equal(engine.dockPage, 1);
+  engine.handleCategoryTab('build', true);
   assert.equal(engine.dockPage, 0);
 
   // Opening 'vehicle' starts at page 0; repeating 'vehicle' cycles to page 1 and back to 0
@@ -1070,37 +1079,39 @@ test('dock category hotkeys reset to page 0 on switch, cycle forward on repeat, 
   assert.equal(engine.dockTab, 'air');
   assert.equal(engine.dockPage, 0);
 
-  // Quick spawn slot 0 on infantry (Z -> inf_rifleman, cost 10)
+  // Quick spawn slot 0 on infantry (Z -> inf_scout, cost 12)
   engine.handleCategoryTab('infantry', false);
   engine.handleDockSlotHotkey(0, false);
   assert.equal(engine.units.length, 1);
-  assert.equal(engine.units[0].specId, 'inf_rifleman');
-  assert.equal(engine.economy.gold, 210);
+  assert.equal(engine.units[0].specId, 'inf_scout');
+  assert.equal(engine.economy.gold, 208);
 
-  // Shift+Z spawns 5 riflemen at once
+  // Shift+Z spawns 5 scouts at once
   engine.handleDockSlotHotkey(0, true);
   assert.equal(engine.units.length, 6);
-  assert.equal(engine.economy.gold, 160);
+  assert.equal(engine.economy.gold, 148);
 
-  // Vehicles page 2 (items 6..7: veh_heavy_tank [72], veh_siege_tank), Shift+Z buys 2 heavies from 160 gold
+  // Vehicles page 2 (slot 0: veh_mortar [60]), Shift+Z buys 2 mortars from 148 gold -> 28 left
   engine.handleCategoryTab('vehicle', true);
   engine.handleCategoryTab('vehicle', true); // page 1 (2/2)
   assert.equal(engine.dockPage, 1);
   engine.handleDockSlotHotkey(0, true);
-  const heavies = engine.units.filter((u) => u.specId === 'veh_heavy_tank');
-  assert.equal(heavies.length, 2);
-  assert.equal(engine.economy.gold, 16);
+  const mortars = engine.units.filter((u) => u.specId === 'veh_mortar');
+  assert.equal(mortars.length, 2);
+  assert.equal(engine.economy.gold, 28);
 
-  // Empty slot 5 on page 2 (only 2 items on vehicle page 2) is ignored cleanly
+  // Locked high-tier slot 5 on air page 2 (air_strat_bomber requires level 6 & 210g) does not spend gold
+  engine.handleCategoryTab('air', true);
+  engine.handleCategoryTab('air', true);
   engine.handleDockSlotHotkey(5, false);
-  assert.equal(engine.economy.gold, 16);
+  assert.equal(engine.economy.gold, 28);
 
   // Build tab + slot hotkey toggles buildMode
   engine.handleCategoryTab('build', true);
   assert.equal(engine.dockTab, 'build');
   assert.equal(engine.dockPage, 0);
-  engine.handleDockSlotHotkey(2, false); // trench
-  assert.equal(engine.buildMode, 'trench');
+  engine.handleDockSlotHotkey(2, false); // relay_post (unlocked at econLevel 1+)
+  assert.equal(engine.buildMode, 'relay_post');
   engine.handleDockSlotHotkey(2, false);
   assert.equal(engine.buildMode, null);
 
@@ -1149,14 +1160,12 @@ test('notice ladder queues max 4 items with tones and expires at 0x speed; group
 
   // Dock feedback: buy vs no_gold
   engine.handleCategoryTab('infantry', false);
-  engine.handleDockSlotHotkey(0, false); // rifleman 10 gold -> 15 left
+  engine.handleDockSlotHotkey(0, false); // inf_scout 12 gold -> 13 left
   snap = engine.getHudSnapshot();
   assert.equal(snap.lastDockFeedback?.kind, 'buy');
   assert.equal(snap.lastDockFeedback?.slotIdx, 0);
 
-  engine.handleDockSlotHotkey(4, false); // expensive/insufficient slot or sniper/bazooka
-  // Try heavy tank (72 gold) on vehicle p2 with 15 gold left -> no_gold
-  engine.handleCategoryTab('vehicle', true);
+  // Try veh_armored_car (28 gold, econLevel 0) on vehicle p0 with 13 gold left -> no_gold
   engine.handleCategoryTab('vehicle', true);
   engine.handleDockSlotHotkey(0, false);
   snap = engine.getHudSnapshot();
@@ -1187,9 +1196,9 @@ test('notice ladder queues max 4 items with tones and expires at 0x speed; group
   });
 
   engine.units = [
-    mkUnit('r1', 'inf_rifleman', 2),
-    mkUnit('r2', 'inf_rifleman', 2),
-    mkUnit('t1', 'veh_medium_tank', 2),
+    mkUnit('r1', 'inf_specops', 2),
+    mkUnit('r2', 'inf_specops', 2),
+    mkUnit('t1', 'veh_light_tank', 2),
   ];
   engine.selectAllPlayerArmy();
   snap = engine.getHudSnapshot();
@@ -1197,11 +1206,11 @@ test('notice ladder queues max 4 items with tones and expires at 0x speed; group
   assert.ok(snap.selectedSummary?.title.includes('Отряд #2'));
   assert.equal(snap.selectedSummary?.unitGroups?.length, 2);
 
-  engine.filterSelectionBySpec('inf_rifleman');
+  engine.filterSelectionBySpec('inf_specops');
   snap = engine.getHudSnapshot();
   assert.equal(engine.selectedUnitIds.size, 2);
   assert.equal(snap.selectedSummary?.unitGroups?.length, 1);
-  assert.equal(snap.selectedSummary?.unitGroups?.[0].specId, 'inf_rifleman');
+  assert.equal(snap.selectedSummary?.unitGroups?.[0].specId, 'inf_specops');
 
   // HQ feedback distinguishes single select tap vs rapid second focus tap
   engine.handleHqHotkey();
@@ -1210,15 +1219,15 @@ test('notice ladder queues max 4 items with tones and expires at 0x speed; group
   assert.equal(engine.getHudSnapshot().lastHqFeedback?.kind, 'focus');
 
   // Batch dock purchase reports isBatch: true and actual spawned count
-  engine.economy.gold = 30;
+  engine.economy.gold = 36;
   engine.handleCategoryTab('infantry', false);
-  engine.handleDockSlotHotkey(0, false); // 1 rifleman (cost 10, 20 gold left)
+  engine.handleDockSlotHotkey(0, false); // 1 scout (cost 12, 24 gold left)
   snap = engine.getHudSnapshot();
   assert.equal(snap.lastDockFeedback?.kind, 'buy');
   assert.equal(snap.lastDockFeedback?.isBatch, false);
   assert.equal(snap.lastDockFeedback?.count, 1);
 
-  engine.handleDockSlotHotkey(0, true); // Shift buy spawns 2 riflemen from remaining 20 gold
+  engine.handleDockSlotHotkey(0, true); // Shift buy spawns 2 scouts from remaining 24 gold
   snap = engine.getHudSnapshot();
   assert.equal(snap.lastDockFeedback?.kind, 'buy');
   assert.equal(snap.lastDockFeedback?.isBatch, true);
@@ -1231,8 +1240,8 @@ test('match telemetry records damageDealt, goldEarned, peakEconLevel, primaryCat
   engine.setBattleMode('ffa');
   engine.setPlayerConfig({
     influenceScale: 1,
-    startGold: 160,
-    startEconLevel: 0,
+    startGold: 320,
+    startEconLevel: 2,
     startingUnits: {},
   });
   engine.regenerateMap(4242);
@@ -1240,17 +1249,17 @@ test('match telemetry records damageDealt, goldEarned, peakEconLevel, primaryCat
   engine.bots = [];
   engine.units = [];
 
-  // Spawn 2 player heavy tanks & upgrade econ once -> peakEconLevel = 1, primaryCategory = 'vehicle'
+  // Spawn 2 player light tanks & upgrade econ once -> peakEconLevel = 3, primaryCategory = 'vehicle'
   engine.trySpawnPlayerUnit('veh_light_tank');
   engine.trySpawnPlayerUnit('veh_light_tank');
-  engine.trySpawnPlayerUnit('inf_rifleman');
+  engine.trySpawnPlayerUnit('inf_specops');
   assert.equal(engine.tryUpgradeEconomy(), true);
 
-  // Place bot_0 rifleman and deal damage + destroy bot_0 HQ
+  // Place bot_0 specops and deal damage + destroy bot_0 HQ
   const enemyHq = engine.getHq('bot_0')!;
   const botUnit: Unit = {
     id: 'bot_u1',
-    specId: 'inf_rifleman',
+    specId: 'inf_specops',
     faction: 'bot_0',
     x: enemyHq.x - 40,
     y: enemyHq.y,
@@ -1329,7 +1338,7 @@ test('match telemetry records damageDealt, goldEarned, peakEconLevel, primaryCat
 
   const snap = engine.getHudSnapshot();
   assert.equal(snap.stats.winner, 'player');
-  assert.equal(snap.stats.peakEconLevel, 1);
+  assert.equal(snap.stats.peakEconLevel, 3);
   assert.equal(snap.stats.primaryCategory, 'vehicle');
   assert.equal(snap.stats.topSpecId, 'veh_light_tank');
   assert.equal(snap.stats.topSpecCount, 2);
@@ -1341,7 +1350,7 @@ test('match telemetry records damageDealt, goldEarned, peakEconLevel, primaryCat
   const botRow = snap.stats.factions.find((f) => f.faction === 'bot_0')!;
   assert.equal(playerRow.survived, true);
   assert.equal(playerRow.unitsDestroyed, 1);
-  assert.equal(playerRow.peakEconLevel, 1);
+  assert.equal(playerRow.peakEconLevel, 3);
   assert.equal(botRow.survived, false);
   assert.equal(botRow.unitsLost, 1);
   assert.ok(botRow.eliminatedAtSec !== null);
@@ -1685,15 +1694,19 @@ test('per-participant and per-team economySpeed scale player and AI income indep
 
   const snap = engine.getHudSnapshot();
   assert.equal(snap.playerEconomySpeed, 2.5);
-  // Base tier 0 income is 1 -> 1 * 2.5 = 2.5
-  assert.equal(snap.incomePerSec, 2.5);
+  // Base tier 0 income is 2 -> 2 * 2.5 = 5.0
+  assert.equal(snap.incomePerSec, 5);
 
   const bot0 = engine.bots.find((b) => b.faction === 'bot_0')!;
   const bot1 = engine.bots.find((b) => b.faction === 'bot_1')!;
   assert.equal(bot0.economySpeed, 2);
   assert.equal(bot1.economySpeed, 0.5);
 
-  // Confirm gold accumulation rate scales by each participant's speed over 1s
+  // Confirm gold accumulation rate scales by each participant's speed over 1s without bot spending
+  bot0.thinkTimer = 99;
+  bot0.buildTimer = 99;
+  bot1.thinkTimer = 99;
+  bot1.buildTimer = 99;
   const pGold0 = engine.economy.gold;
   const b0Gold0 = bot0.economy.gold;
   const b1Gold0 = bot1.economy.gold;

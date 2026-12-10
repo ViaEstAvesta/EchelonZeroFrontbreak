@@ -30,58 +30,129 @@ export type TerrainTemplate = 'random' | 'plains' | 'ridges' | 'cliffs' | 'archi
 
 export type CoverDensity = 'low' | 'medium' | 'high';
 
+export type ObstacleCountLevel = 'none' | 'low' | 'medium' | 'high' | 'max';
+export type ObstacleSizeLevel = 'small' | 'normal' | 'large' | 'giant';
+export type RockFormationStyle = 'mixed' | 'boulders' | 'ridges';
+export type ObstacleCategoryId = 'rocks' | 'forests' | 'rubble';
+
+export interface ObstacleCategorySetting {
+  count: ObstacleCountLevel;
+  size: ObstacleSizeLevel;
+}
+
+export interface MapObstacleSettings {
+  rocks: ObstacleCategorySetting;
+  forests: ObstacleCategorySetting;
+  rubble: ObstacleCategorySetting;
+  rockStyle: RockFormationStyle;
+  rockStyleCustom?: boolean;
+}
+
 export type UiTheme = 'light' | 'dark' | 'night' | 'ocean';
 
 export type UnitCategory = 'infantry' | 'vehicle' | 'air';
 export type DockTab = UnitCategory | 'build';
 
 export type VehicleSubType = 'car' | 'apc' | 'tank';
-export type AirSubType = 'plane' | 'attack_heli' | 'transport_heli';
+export type AirSubType =
+  | 'plane'
+  | 'attack_heli'
+  | 'transport_heli'
+  | 'support_plane'
+  | 'gunship'
+  | 'dropship';
 
 export type DamageType = 'kinetic' | 'explosive' | 'ap' | 'aa' | 'thermal';
 
-export type ArmorClass = 'infantry' | 'light' | 'heavy' | 'air';
+export type ArmorClass = 'infantry' | 'light' | 'heavy' | 'fortification';
+
+export type SkyAltitude = 'low' | 'medium' | 'high';
 
 export type TargetDomain = 'ground' | 'air' | 'both';
+
+export type ProjectileKind =
+  | 'bullet'
+  | 'shell'
+  | 'ap_shell'
+  | 'grenade'
+  | 'rocket'
+  | 'missile'
+  | 'tactical_missile'
+  | 'cruise_missile'
+  | 'nuke_missile'
+  | 'bomb'
+  | 'flame'
+  | 'aa_missile'
+  | 'flare';
 
 export type FormationType = 'line' | 'column' | 'wedge' | 'dispersed' | 'current';
 
 export type ObstacleType = 'rough' | 'rock' | 'tree' | 'boulder' | 'plateau';
 
 export type BuildingType =
-  | 'sandbags'
-  | 'hedgehogs'
-  | 'trench'
   | 'bunker'
-  | 'aa_turret'
-  | 'repair_depot';
+  | 'pillbox'
+  | 'relay_post'
+  | 'at_turret'
+  | 'sam_turret'
+  | 'extractor'
+  | 'radar_station'
+  | 'repair_depot'
+  | 'artillery_pos'
+  | 'pro_station'
+  | 'missile_silo'
+  | 'nuke_silo';
+
+export type HqBranchId = 'bastion' | 'barrage' | 'command';
+
+export type HqFinalId =
+  | 'bastion_citadel'
+  | 'bastion_aegis'
+  | 'barrage_salvo'
+  | 'barrage_tactical'
+  | 'command_industry'
+  | 'command_orbital';
 
 export type UnitId =
-  // 6 Infantry
-  | 'inf_rifleman'
+  // 12 Infantry (6 Line + 6 Special)
+  | 'inf_scout'
+  | 'inf_specops'
   | 'inf_mg'
-  | 'inf_at'
+  | 'inf_rpg'
   | 'inf_sniper'
-  | 'inf_aa'
-  | 'inf_sapper'
-  // 8 Vehicles (2 cars, 2 APCs, 4 tanks)
-  | 'veh_scout_car'
-  | 'veh_aa_truck'
-  | 'veh_wheeled_apc'
+  | 'inf_flamer'
+  | 'inf_medic'
+  | 'inf_engineer'
+  | 'inf_manpads'
+  | 'inf_radio'
+  | 'inf_atgm'
+  | 'inf_saboteur'
+  // 12 Vehicles (6 Armored + 6 Artillery & Special)
+  | 'veh_armored_car'
+  | 'veh_apc'
   | 'veh_ifv'
   | 'veh_light_tank'
-  | 'veh_medium_tank'
+  | 'veh_sam'
   | 'veh_heavy_tank'
-  | 'veh_siege_tank'
-  // 8 Air (4 planes, 3 attack helicopters, 1 transport helicopter)
+  | 'veh_mortar'
+  | 'veh_command'
+  | 'veh_spg'
+  | 'veh_howitzer'
+  | 'veh_mlrs'
+  | 'veh_tos'
+  // 12 Air (Page 0 Tactical + Page 1 Strategic)
+  | 'air_transport_heli'
+  | 'air_light_heli'
+  | 'air_attack_heli'
   | 'air_fighter'
   | 'air_attacker'
   | 'air_bomber'
-  | 'air_recon_jet'
-  | 'air_light_heli'
-  | 'air_at_heli'
-  | 'air_heavy_heli'
-  | 'air_transport_heli';
+  | 'air_awacs'
+  | 'air_ew'
+  | 'air_dropship'
+  | 'air_interceptor'
+  | 'air_gunship'
+  | 'air_strat_bomber';
 
 export type EconomySpeedMultiplier =
   | 0.5
@@ -99,7 +170,7 @@ export type StartingUnitsMap = Partial<Record<UnitId, number>>;
 
 export interface PlayerConfig {
   influenceScale: number;
-  startGold: number | null; // null = default (35)
+  startGold: number | null; // null = default
   startEconLevel: EconLevel;
   startingUnits: StartingUnitsMap;
   economySpeed?: EconomySpeedMultiplier;
@@ -132,12 +203,37 @@ export interface GameSettings {
   batchShortageMode?: BatchShortageMode;
 }
 
+export interface WeaponSpec {
+  id: string;
+  name: string;
+  damage: number;
+  damageType: DamageType;
+  targetDomain: TargetDomain;
+  targetAltitudes?: SkyAltitude[];
+  altitudeDamageMult?: Partial<Record<SkyAltitude, number>>;
+  range: number;
+  reloadTime: number;
+  splashRadius: number;
+  arcing: boolean;
+  ignoresCover?: boolean;
+  projectileSpeed: number;
+  projectileKind?: ProjectileKind;
+  isInterceptableMissile?: boolean;
+  burstCount?: number;
+  burstInterval?: number;
+  proxyBoosted?: boolean;
+  signalerDamageMult?: number;
+  fortificationDamageMult?: number;
+}
+
 export interface UnitSpec {
   id: UnitId;
   name: string;
   shortName: string;
   category: UnitCategory;
   subType?: VehicleSubType | AirSubType;
+  page?: 0 | 1;
+  requiredEconLevel?: EconLevel;
   cost: number;
   maxHp: number;
   speed: number;
@@ -145,13 +241,42 @@ export interface UnitSpec {
   damage: number;
   damageType: DamageType;
   armorClass: ArmorClass;
+  skyAltitude?: SkyAltitude;
   targetDomain: TargetDomain;
+  targetAltitudes?: SkyAltitude[];
+  altitudeDamageMult?: Partial<Record<SkyAltitude, number>>;
   reloadTime: number;
   splashRadius: number;
   arcing: boolean;
   ignoresCover?: boolean;
   transportCapacity?: number;
   canRepair?: boolean;
+  healAuraRadius?: number;
+  healRate?: number;
+  repairAuraRadius?: number;
+  repairAuraRate?: number;
+  reloadAuraRadius?: number;
+  reloadAuraBoost?: number;
+  isSignaler?: boolean;
+  proxyRadius?: number;
+  proxyDuration?: number;
+  proxyCooldown?: number;
+  radarRadius?: number;
+  isStealth?: boolean;
+  stealthDetectRange?: number;
+  requiresDeploy?: boolean;
+  deployDuration?: number;
+  proxyBoosted?: boolean;
+  isInterceptableMissile?: boolean;
+  burstCount?: number;
+  burstInterval?: number;
+  projectileKind?: ProjectileKind;
+  weapons?: WeaponSpec[];
+  dropsLightVehicle?: boolean;
+  ewJamRadius?: number;
+  airPassMode?: 'hover' | 'strafe' | 'orbit';
+  priorityAirTargets?: UnitId[];
+  flareCooldown?: number;
   visionRange: number;
   radius: number;
   projectileSpeed: number;
@@ -164,9 +289,13 @@ export interface BuildingSpec {
   id: BuildingType;
   name: string;
   shortName: string;
+  page?: 0 | 1;
   cost: number;
   maxHp: number;
   radius: number;
+  buildTime: number;
+  requiredEconLevel?: EconLevel;
+  maxPerFaction?: number;
   armorClass: ArmorClass;
   garrisonCapacity: number;
   blocksVehicles: boolean;
@@ -175,11 +304,37 @@ export interface BuildingSpec {
   coverBonus: number;
   rangeBonus: number;
   repairsVehicles: boolean;
+  repairRadius?: number;
+  healRateInfantry?: number;
+  repairRateVehicle?: number;
+  incomeBonus?: number;
+  territoryRadiusBonus?: number;
+  explosionRadius?: number;
+  explosionDamage?: number;
+  stealthDetectRange?: number;
+  radarRadiusBoost?: number;
+  proRadius?: number;
+  proCooldown?: number;
+  launchCost?: number;
+  launchCooldown?: number;
+  requiresProxyForFire?: boolean;
+  nukeLockTime?: number;
+  nukeRadius?: number;
+  nukeDamage?: number;
   attackDamage: number;
   attackRange: number;
   attackReload: number;
   attackType?: DamageType;
   targetDomain?: TargetDomain;
+  targetAltitudes?: SkyAltitude[];
+  splashRadius?: number;
+  arcing?: boolean;
+  ignoresCover?: boolean;
+  proxyBoosted?: boolean;
+  projectileSpeed?: number;
+  projectileKind?: ProjectileKind;
+  weapons?: WeaponSpec[];
+  visionRange: number;
   description: string;
 }
 
@@ -197,6 +352,7 @@ export interface Obstacle {
   rotation: number;
   points: Vec2[];
   heightLevel: number;
+  burned?: boolean;
 }
 
 export type EconLevel = 0 | 1 | 2 | 3 | 4 | 5;
@@ -216,6 +372,11 @@ export interface Headquarter {
   territoryRadius: number;
   econLevel: EconLevel;
   designVariant: HqDesignVariant;
+  hqBranch?: HqBranchId | null;
+  hqFinal?: HqFinalId | null;
+  branchCooldown?: number;
+  specialCooldown?: number;
+  proInterceptCooldown?: number;
   turretAngle: number;
   turretReloadTimer: number;
   destroyed: boolean;
@@ -233,10 +394,32 @@ export interface Building {
   radius: number;
   garrisonIds: string[];
   reloadTimer: number;
+  weaponReloadTimers?: number[];
   turretAngle: number;
   hitFlash: number;
+  buildProgress?: number;
+  underConstruction?: boolean;
   isRuin?: boolean;
   ruinFade?: number;
+  proCooldown?: number;
+  siloCooldown?: number;
+  siloMaxCooldown?: number;
+  siloHatchOpen?: number;
+  radarAngle?: number;
+  recoil?: number;
+}
+
+export interface ProxyZone {
+  id: string;
+  faction: FactionId;
+  sourceUnitId?: string | null;
+  sourceKind: 'radio' | 'command' | 'orbital' | 'awacs' | 'pro';
+  x: number;
+  y: number;
+  radius: number;
+  ttl: number;
+  maxTtl: number;
+  revealsStealth?: boolean;
 }
 
 export type CombatStance = 'aggressive' | 'defensive' | 'hold';
@@ -264,6 +447,21 @@ export interface QueuedOrder {
   navGridVersion?: number;
 }
 
+export interface SalvoBurstTask {
+  remaining: number;
+  timer: number;
+  interval: number;
+  weaponIndex: number;
+  targetX: number;
+  targetY: number;
+  targetEntityId: string | null;
+  shotIndex?: number;
+  salvoTotal?: number;
+  salvoHeading?: number;
+}
+
+export type UnitDeployState = 'packed' | 'deploying' | 'deployed' | 'packing';
+
 export interface Unit {
   id: string;
   specId: UnitId;
@@ -273,9 +471,16 @@ export interface Unit {
   vx: number;
   vy: number;
   angle: number;
+  turretAngle?: number;
   hp: number;
   maxHp: number;
   reloadTimer: number;
+  weaponReloadTimers?: number[];
+  deployState?: UnitDeployState;
+  deployTimer?: number;
+  proxyCooldown?: number;
+  stealthRevealedTimer?: number;
+  salvoQueue?: SalvoBurstTask[];
   order: OrderType;
   targetPos: Vec2 | null;
   targetEntityId: string | null;
@@ -307,8 +512,19 @@ export interface Unit {
   isDying?: boolean;
   deathTimer?: number;
   inCover?: boolean;
+  coverKind?: 'bunker' | 'forest' | 'rubble' | 'ruins' | 'crater' | null;
+  coverBonus?: number;
   onPlateau?: boolean;
+  inShallows?: boolean;
+  inForest?: boolean;
   repairedByDepot?: boolean;
+  recoil?: number;
+  flareCooldown?: number;
+  airOrbitAngle?: number;
+  airPassPhase?: 'approach' | 'overshoot';
+  airPassUntil?: number;
+  airPassAnchor?: Vec2 | null;
+  ewJammed?: boolean;
 }
 
 export interface Projectile {
@@ -327,9 +543,22 @@ export interface Projectile {
   damage: number;
   damageType: DamageType;
   targetDomain: TargetDomain;
+  targetAltitudes?: SkyAltitude[];
+  altitudeDamageMult?: Partial<Record<SkyAltitude, number>>;
+  signalerDamageMult?: number;
+  fortificationDamageMult?: number;
   splashRadius: number;
   arcing: boolean;
   ignoresCover: boolean;
+  projectileKind?: ProjectileKind;
+  isHoming?: boolean;
+  isInterceptableMissile?: boolean;
+  intercepted?: boolean;
+  maxArcHeight?: number;
+  isCruiseMissile?: boolean;
+  isNuke?: boolean;
+  sinusSeed?: number;
+  pendingNukeId?: string;
   color: string;
   trail: Vec2[];
 }
@@ -345,7 +574,7 @@ export interface Particle {
   alpha: number;
   life: number;
   maxLife: number;
-  kind: 'spark' | 'smoke' | 'ring' | 'debris' | 'heal' | 'flame';
+  kind: 'spark' | 'smoke' | 'ring' | 'debris' | 'heal' | 'flame' | 'mushroom' | 'napalm' | 'flare';
 }
 
 export interface ScorchMark {
@@ -353,6 +582,73 @@ export interface ScorchMark {
   y: number;
   radius: number;
   alpha: number;
+  isNuclear?: boolean;
+  isRadioactive?: boolean;
+  craterRim?: boolean;
+  age?: number;
+}
+
+export interface VehicleWreck {
+  id: string;
+  specId: UnitId;
+  x: number;
+  y: number;
+  angle: number;
+  radius: number;
+  color: string;
+  life: number;
+  maxLife: number;
+  smokeTimer: number;
+}
+
+export interface TreadTrack {
+  x: number;
+  y: number;
+  angle: number;
+  width: number;
+  alpha: number;
+}
+
+export interface HeatFlare {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+}
+
+export interface WaterRipple {
+  x: number;
+  y: number;
+  radius: number;
+  maxRadius: number;
+  alpha: number;
+  life: number;
+  maxLife: number;
+}
+
+export interface PendingNukeLaunch {
+  id: string;
+  faction: FactionId;
+  siloId: string;
+  x: number;
+  y: number;
+  sourceProxyId: string;
+  sourceUnitId: string | null;
+  timer: number;
+  maxTimer: number;
+  color: string;
+  aborted?: boolean;
+  abortedTimer?: number;
+}
+
+export interface NukeFlashEvent {
+  x: number;
+  y: number;
+  timer: number;
+  maxTimer: number;
+  radius: number;
 }
 
 export interface BridgeWaypoint {
@@ -370,6 +666,7 @@ export interface MapData {
   terrainTemplate: TerrainTemplate;
   resolvedTerrain: Exclude<TerrainTemplate, 'random'>;
   coverDensity: CoverDensity;
+  obstacleSettings?: MapObstacleSettings;
   width: number;
   height: number;
   islandPolygon: Vec2[];
@@ -383,6 +680,7 @@ export interface MapData {
   islandRadiusY: number;
   obstacles: Obstacle[];
   hqPositions: Vec2[]; // Index 0 = player, 1..N = bots
+  terrainRevision?: number;
 }
 
 export interface EconomyState {
@@ -450,6 +748,8 @@ export interface HqHudInfo {
   maxHp: number;
   destroyed: boolean;
   difficulty?: Difficulty;
+  hqBranch?: HqBranchId | null;
+  hqFinal?: HqFinalId | null;
 }
 
 export type SquadFeedbackKind = 'existing' | 'empty' | 'formed';
@@ -562,6 +862,19 @@ export interface SelectedUnitGroup {
   maxHp: number;
 }
 
+export interface WeaponHudReadout {
+  id: string;
+  name: string;
+  damage: number;
+  damageTypeLabel: string;
+  range: number;
+  reloadTime: number;
+  cooldownLeft: number;
+  targetDomain: TargetDomain;
+}
+
+export type AbilityAimMode = 'proxy' | 'orbital' | 'tactical_missile' | 'silo_missile' | 'silo_nuke';
+
 export interface HudSnapshot {
   phase: GamePhase;
   battleMode: BattleMode;
@@ -582,6 +895,8 @@ export interface HudSnapshot {
   terrainTemplate: TerrainTemplate;
   resolvedTerrain: Exclude<TerrainTemplate, 'random'>;
   coverDensity: CoverDensity;
+  obstacleSettings: MapObstacleSettings;
+  useCustomObstacles: boolean;
   seed: number;
   gold: number;
   maxGold: number;
@@ -594,13 +909,18 @@ export interface HudSnapshot {
   playerHqDestroyed: boolean;
   playerHqUnderAttack: boolean;
   playerHqOffscreenAlertNonce: number;
+  playerHqBranch: HqBranchId | null;
+  playerHqFinal: HqFinalId | null;
   selectedUnitIds: string[];
   selectedBuildingId: string | null;
   selectedHqFaction: FactionId | null;
   hqRallyMode: HqRallyMode;
   playerRallyPoints: HqRallyPoints;
+  abilityAimMode: AbilityAimMode | null;
   selectedSummary: {
     kind?: 'unit' | 'group' | 'building' | 'hq';
+    specId?: UnitId;
+    faction?: FactionId;
     title: string;
     subtitle: string;
     hp: number;
@@ -610,6 +930,8 @@ export interface HudSnapshot {
     damage?: number;
     damageTypeLabel?: string;
     armorClassLabel?: string;
+    skyAltitudeLabel?: string;
+    weapons?: WeaponHudReadout[];
     range?: number;
     speed?: number;
     strengths?: string;
@@ -619,12 +941,51 @@ export interface HudSnapshot {
     garrisonCount?: number;
     garrisonCap?: number;
     inCover?: boolean;
+    coverKind?: 'bunker' | 'forest' | 'rubble' | 'ruins' | 'crater' | null;
+    coverBonus?: number;
     onPlateau?: boolean;
+    inShallows?: boolean;
+    inForest?: boolean;
     canUnload?: boolean;
     econLevel?: number;
+    hqBranch?: HqBranchId | null;
+    hqFinal?: HqFinalId | null;
+    hqSpecialCooldown?: number;
+    hqSpecialMaxCooldown?: number;
+    hqTerritoryRadius?: number;
+    isStealth?: boolean;
+    stealthRevealed?: boolean;
+    isSignaler?: boolean;
+    proxyCooldown?: number;
+    proxyMaxCooldown?: number;
+    requiresDeploy?: boolean;
+    deployState?: UnitDeployState;
+    deployProgress?: number;
+    underConstruction?: boolean;
+    buildProgress?: number;
     stance?: CombatStance | 'mixed';
     isPatrolling?: boolean;
     patrolWaypointsCount?: number;
+    buildingType?: BuildingType;
+    buildingCountForFaction?: number;
+    buildingMaxPerFaction?: number;
+    siloCooldown?: number;
+    siloMaxCooldown?: number;
+    siloLaunchCost?: number;
+    launchCost?: number;
+    siloCanLaunch?: boolean;
+    canFireSiloNow?: boolean;
+    siloRequiresProxy?: boolean;
+    requiresProxyForFire?: boolean;
+    cargoUnitName?: string | null;
+    cargoLabel?: string | null;
+    dropsLightVehicle?: boolean;
+    ewJamRadius?: number;
+    ewJammed?: boolean;
+    radarBoosted?: boolean;
+    incomeBonus?: number;
+    proCooldown?: number;
+    proMaxCooldown?: number;
   } | null;
   squadCounts: Record<number, number>;
   lastSquadFeedback: SquadFeedback | null;
@@ -637,6 +998,9 @@ export interface HudSnapshot {
   activeFormation: FormationType;
   formationSpacing: number;
   buildMode: BuildingType | null;
+  buildingCounts: Partial<Record<BuildingType, number>>;
+  pendingNukes: PendingNukeLaunch[];
+  activeNukes?: { x: number; y: number; countdown: number; faction: FactionId }[];
   patrolMode: boolean;
   patrolDraftCount: number;
   canPingAllies: boolean;

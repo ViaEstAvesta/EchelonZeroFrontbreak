@@ -1,7 +1,7 @@
 import { UNIT_SPECS } from './catalog';
 import { canTargetDomain } from './combat';
 import { distance } from './mapGen';
-import { CombatStance, Unit, Vec2 } from './types';
+import { ArmorClass, CombatStance, SkyAltitude, Unit, Vec2 } from './types';
 
 export const MAX_PATROL_WAYPOINTS = 48;
 export const CLUSTER_ALERT_HOP_RADIUS = 145;
@@ -148,7 +148,9 @@ export interface ResolvedThreatTarget {
   entityId: string;
   x: number;
   y: number;
-  armorClass: 'infantry' | 'light' | 'heavy' | 'air';
+  armorClass: ArmorClass;
+  isAir?: boolean;
+  skyAltitude?: SkyAltitude;
   radius: number;
 }
 
@@ -185,7 +187,13 @@ export function shouldIdleUnitRespondToThreat(
     return { respond: false, stopDistance: 6, updateAnchorForward: false };
   }
 
-  if (!canTargetDomain(spec.targetDomain, threat.armorClass)) {
+  const canAnyWeaponHit = spec.weapons?.length
+    ? spec.weapons.some((w) =>
+        canTargetDomain(w.targetDomain, Boolean(threat.isAir), w.targetAltitudes, threat.skyAltitude)
+      )
+    : canTargetDomain(spec.targetDomain, Boolean(threat.isAir), spec.targetAltitudes, threat.skyAltitude);
+
+  if (!canAnyWeaponHit) {
     return { respond: false, stopDistance: 6, updateAnchorForward: false };
   }
 

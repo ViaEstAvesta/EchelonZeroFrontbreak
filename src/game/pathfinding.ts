@@ -64,6 +64,7 @@ export class GroundNavigationGrid {
   private readonly staticVeh: Uint8Array;
   private readonly gridInf: Uint8Array;
   private readonly gridVeh: Uint8Array;
+  private readonly vehCostExtra: Uint8Array; // 0..255 tenths of extra traversal cost for vehicles
 
   // Preallocated A* buffers (zero per-query allocation)
   private readonly gScore: Float32Array;
@@ -76,6 +77,7 @@ export class GroundNavigationGrid {
   private currentStamp = 1;
 
   private lastDynSig = '';
+  private lastTerrainRevision = 0;
 
   constructor(map: MapData) {
     this.map = map;
@@ -92,6 +94,7 @@ export class GroundNavigationGrid {
     this.staticVeh = new Uint8Array(this.totalCells);
     this.gridInf = new Uint8Array(this.totalCells);
     this.gridVeh = new Uint8Array(this.totalCells);
+    this.vehCostExtra = new Uint8Array(this.totalCells);
 
     this.gScore = new Float32Array(this.totalCells);
     this.closedStamp = new Uint32Array(this.totalCells);
@@ -102,6 +105,8 @@ export class GroundNavigationGrid {
     this.heapPos = new Int32Array(this.totalCells);
 
     this.bakeStaticTerrain();
+    this.rebuildVehicleTerrainWeights();
+    this.lastTerrainRevision = map.terrainRevision ?? 0;
     this.gridInf.set(this.staticInf);
     this.gridVeh.set(this.staticVeh);
   }
@@ -137,13 +142,49 @@ export class GroundNavigationGrid {
       }
     }
 
-    // Stamp static impassable obstacles with physical clearance padding
+    // Stamp static impassable obstacles (only basalt boulders block movement completely)
     for (const obs of this.map.obstacles) {
       if (obs.type === 'boulder') {
         this.stampBlockedCircle(this.staticInf, obs.x, obs.y, obs.radius + 10);
         this.stampBlockedCircle(this.staticVeh, obs.x, obs.y, obs.radius + 16);
-      } else if (obs.type === 'rock' || obs.type === 'tree') {
-        this.stampBlockedCircle(this.staticVeh, obs.x, obs.y, obs.radius + 15);
+      }
+    }
+  }
+
+  private stampCostCircle(cx: number, cy: number, radius: number, costTenths: number) {
+    const cs = this.cellSize;
+    const half = cs * 0.5;
+    const minGx = Math.max(0, Math.floor((cx - radius) / cs));
+    const maxGx = Math.min(this.cols - 1, Math.floor((cx + radius) / cs));
+    const minGy = Math.max(0, Math.floor((cy - radius) / cs));
+    const maxGy = Math.min(this.rows - 1, Math.floor((cy + radius) / cs));
+    const rSq = radius * radius;
+
+    for (let gy = minGy; gy <= maxGy; gy++) {
+      const dy = gy * cs + half - cy;
+      const dySq = dy * dy;
+      const rowOff = gy * this.cols;
+      for (let gx = minGx; gx <= maxGx; gx++) {
+        const dx = gx * cs + half - cx;
+        if (dx * dx + dySq <= rSq) {
+          const idx = rowOff + gx;
+          if (costTenths > this.vehCostExtra[idx]) {
+            this.vehCostExtra[idx] = costTenths;
+          }
+        }
+      }
+    }
+  }
+
+  public rebuildVehicleTerrainWeights() {
+    this.vehCostExtra.fill(0);
+    for (const obs of this.map.obstacles) {
+      if (obs.type === 'tree' && !obs.burned) {
+        // ~40% slower through woods -> gently prefer open bypass when short, or drive straight through
+        this.stampCostCircle(obs.x, obs.y, obs.radius + 8, 7);
+      } else if (obs.type === 'rock') {
+        // Light scatter drag: vehicles roll through or skirt smoothly without getting trapped
+        this.stampCostCircle(obs.x, obs.y, obs.radius + 4, 2);
       }
     }
   }
@@ -171,6 +212,12 @@ export class GroundNavigationGrid {
   }
 
   public syncDynamic(buildings: Building[], hqs: Headquarter[]) {
+    const rev = this.map.terrainRevision ?? 0;
+    if (rev !== this.lastTerrainRevision) {
+      this.lastTerrainRevision = rev;
+      this.rebuildVehicleTerrainWeights();
+      this.version++;
+    }
     let sig = '';
     for (let i = 0; i < hqs.length; i++) {
       const h = hqs[i];
@@ -247,7 +294,8 @@ export class GroundNavigationGrid {
     ay: number,
     bx: number,
     by: number,
-    domain: NavDomain
+    domain: NavDomain,
+    avoidHeavyTerrain = false
   ): boolean {
     const grid = this.gridFor(domain);
     const dx = bx - ax;
@@ -273,7 +321,11 @@ export class GroundNavigationGrid {
       const gx = Math.floor(sx / cs);
       const gy = Math.floor(sy / cs);
       if (gx < 0 || gx >= cols || gy < 0 || gy >= rows) return false;
-      if (grid[gy * cols + gx] === 0) return false;
+      const idx = gy * cols + gx;
+      if (grid[idx] === 0) return false;
+      if (avoidHeavyTerrain && domain === 'vehicle' && this.vehCostExtra[idx] >= 6) {
+        return false;
+      }
 
       // Prevent diagonal seam clipping between two touching corner blockers
       if (prevGx >= 0 && gx !== prevGx && gy !== prevGy) {
@@ -429,7 +481,10 @@ export class GroundNavigationGrid {
     const resolvedGoal = this.findClosestPassablePoint(gxWorld, gyWorld, domain, sx, sy, 26);
 
     const startWalkable = this.isWorldWalkable(sx, sy, domain);
-    if (startWalkable && this.hasLineOfSight(sx, sy, resolvedGoal.x, resolvedGoal.y, domain)) {
+    if (
+      startWalkable &&
+      this.hasLineOfSight(sx, sy, resolvedGoal.x, resolvedGoal.y, domain, domain === 'vehicle')
+    ) {
       return [resolvedGoal];
     }
 
@@ -576,7 +631,9 @@ export class GroundNavigationGrid {
           }
         }
 
-        const stepCost = DIRS_8[d][2] + this.cellEdgePenalty(grid, nx, ny);
+        const terrainPenalty =
+          domain === 'vehicle' ? this.vehCostExtra[nIdx] * 0.1 : 0;
+        const stepCost = DIRS_8[d][2] + this.cellEdgePenalty(grid, nx, ny) + terrainPenalty;
         const tentG = curG + stepCost;
 
         if (open[nIdx] !== stamp) {
@@ -637,11 +694,24 @@ export class GroundNavigationGrid {
       smoothed.push(anchor);
     }
 
+    let rawEnteredForest = false;
+    if (domain === 'vehicle') {
+      for (let k = 0; k < rawCells.length; k++) {
+        const cgx = this.worldToCellX(rawCells[k].x);
+        const cgy = this.worldToCellY(rawCells[k].y);
+        if (this.vehCostExtra[cgy * cols + cgx] >= 6) {
+          rawEnteredForest = true;
+          break;
+        }
+      }
+    }
+    const smoothAvoidForest = domain === 'vehicle' && !rawEnteredForest;
+
     let i = 0;
     while (i < pts.length - 1) {
       let furthest = i + 1;
       for (let j = pts.length - 1; j > i + 1; j--) {
-        if (this.hasLineOfSight(pts[i].x, pts[i].y, pts[j].x, pts[j].y, domain)) {
+        if (this.hasLineOfSight(pts[i].x, pts[i].y, pts[j].x, pts[j].y, domain, smoothAvoidForest)) {
           furthest = j;
           break;
         }

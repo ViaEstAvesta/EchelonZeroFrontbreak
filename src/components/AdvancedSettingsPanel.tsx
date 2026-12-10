@@ -6,12 +6,15 @@ import {
   Compass,
   Construction,
   EyeOff,
+  Layers,
   Minus,
+  Mountain,
   Plane,
   Plus,
   ShieldAlert,
   Sliders,
   Swords,
+  Trees,
   Truck,
   Users,
   Zap,
@@ -24,9 +27,15 @@ import {
   ECONOMY_TIERS,
   FACTION_COLORS,
   INFLUENCE_SCALE_OPTIONS,
+  OBSTACLE_COUNT_LABELS,
+  OBSTACLE_COUNT_OPTIONS,
+  OBSTACLE_SIZE_LABELS,
+  OBSTACLE_SIZE_OPTIONS,
+  ROCK_STYLE_OPTIONS,
   STARTING_UNIT_PRESETS,
   TEAM_BADGE_COLORS,
   TEAM_IDS,
+  TERRAIN_TEMPLATE_LABELS,
   ThemePalette,
   UNIT_LIST,
   UNIT_SPECS,
@@ -37,10 +46,16 @@ import {
   Difficulty,
   EconLevel,
   EconomySpeedMultiplier,
+  MapObstacleSettings,
   ObserverBattleFormat,
+  ObstacleCategoryId,
+  ObstacleCountLevel,
+  ObstacleSizeLevel,
   PlayerConfig,
+  RockFormationStyle,
   StartingUnitsMap,
   TeamId,
+  TerrainTemplate,
   UnitCategory,
   UnitId,
 } from '../game/types';
@@ -55,6 +70,9 @@ interface AdvancedSettingsPanelProps {
   difficulty: Difficulty;
   economySpeed: EconomySpeedMultiplier;
   fogOfWar: boolean;
+  resolvedTerrain: Exclude<TerrainTemplate, 'random'>;
+  obstacleSettings: MapObstacleSettings;
+  useCustomObstacles: boolean;
   botCount: number;
   playerConfig: PlayerConfig;
   botConfigs: BotConfig[];
@@ -72,6 +90,9 @@ interface AdvancedSettingsPanelProps {
   onChangeEconomySpeed: (speed: EconomySpeedMultiplier) => void;
   onSetEconomySpeedForTeam: (team: TeamId, speed: EconomySpeedMultiplier) => void;
   onChangeFogOfWar: (enabled: boolean) => void;
+  onChangeObstacleCount: (category: ObstacleCategoryId, count: ObstacleCountLevel) => void;
+  onChangeObstacleSize: (category: ObstacleCategoryId, size: ObstacleSizeLevel) => void;
+  onChangeRockStyle: (style: RockFormationStyle) => void;
   onSetStartEconLevelForAll: (level: EconLevel) => void;
   onSetStartEconLevelForTeam: (team: TeamId, level: EconLevel) => void;
   onSetStartingUnitsForAll: (units: StartingUnitsMap) => void;
@@ -89,6 +110,9 @@ export function AdvancedSettingsPanel({
   difficulty,
   economySpeed,
   fogOfWar,
+  resolvedTerrain,
+  obstacleSettings,
+  useCustomObstacles,
   botCount,
   playerConfig,
   botConfigs,
@@ -106,6 +130,9 @@ export function AdvancedSettingsPanel({
   onChangeEconomySpeed,
   onSetEconomySpeedForTeam,
   onChangeFogOfWar,
+  onChangeObstacleCount,
+  onChangeObstacleSize,
+  onChangeRockStyle,
   onSetStartEconLevelForAll,
   onSetStartEconLevelForTeam,
   onSetStartingUnitsForAll,
@@ -1178,6 +1205,205 @@ export function AdvancedSettingsPanel({
           <ChevronRight className="relative z-10 w-4 h-4 shrink-0 text-[#C9963B] transition-transform duration-300 group-hover:translate-x-1" />
         </button>
       </div>
+
+      {/* 2.5 Препятствия карты (Количество, размер массивов, характер скал) */}
+      <SectionSurface
+        palette={palette}
+        testId="advanced-obstacles"
+        title="Препятствия карты"
+        icon={<Mountain className="w-3.5 h-3.5" />}
+        rightMeta={
+          <span
+            data-testid="advanced-obstacles-mode"
+            className="font-mono-tabular text-[11px] font-bold whitespace-nowrap"
+            style={{ color: useCustomObstacles ? '#C9963B' : palette.textMuted }}
+          >
+            {useCustomObstacles
+              ? 'Индивидуально'
+              : `Пресет: ${OBSTACLE_COUNT_LABELS[obstacleSettings.rocks.count]}`}
+          </span>
+        }
+      >
+        {/* Характер скал */}
+        <div
+          className={`rounded-lg border px-2.5 py-2 flex flex-col gap-1.5 transition-opacity duration-300 ${
+            obstacleSettings.rocks.count === 'none' ? 'opacity-55' : 'opacity-100'
+          }`}
+          style={{
+            backgroundColor: palette.panelBg,
+            borderColor: palette.panelBorder,
+          }}
+        >
+          <div className="flex items-center justify-between gap-2 text-[11px] font-semibold">
+            <span style={{ color: palette.textMuted }}>Характер скал</span>
+            <span
+              data-testid="adv-rock-style-meta"
+              className="text-[10.5px] font-bold whitespace-nowrap"
+              style={{ color: obstacleSettings.rockStyleCustom ? '#C9963B' : palette.textMuted }}
+            >
+              {obstacleSettings.rockStyleCustom
+                ? 'Выбран вручную'
+                : `Авто · ${TERRAIN_TEMPLATE_LABELS[resolvedTerrain]}`}
+            </span>
+          </div>
+          <div className="grid grid-cols-3 gap-1.5">
+            {ROCK_STYLE_OPTIONS.map((opt) => {
+              const active = obstacleSettings.rockStyle === opt.id;
+              return (
+                <LuxuryOptionButton
+                  key={opt.id}
+                  palette={palette}
+                  active={active}
+                  activeMode="accent"
+                  accentColor={playerColor}
+                  data-testid={`adv-rock-style-${opt.id}`}
+                  onClick={() => {
+                    soundEngine.playClick(605);
+                    onChangeRockStyle(opt.id);
+                  }}
+                  className="py-1 px-2 text-[11px] font-semibold whitespace-nowrap"
+                >
+                  {opt.label}
+                </LuxuryOptionButton>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Три категории препятствий */}
+        <div className="flex flex-col gap-2">
+          {(
+            [
+              {
+                id: 'rocks' as const,
+                title: 'Скалы',
+                hint: 'Непроходимые гряды и валуны',
+                icon: <Mountain className="w-3.5 h-3.5 text-[#94A3B8]" />,
+              },
+              {
+                id: 'forests' as const,
+                title: 'Лесные массивы',
+                hint: 'Укрытие пехоты, замедление техники',
+                icon: <Trees className="w-3.5 h-3.5 text-[#10B981]" />,
+              },
+              {
+                id: 'rubble' as const,
+                title: 'Руины и россыпи',
+                hint: 'Бетонные обломки и каменистые поля',
+                icon: <Layers className="w-3.5 h-3.5 text-[#C9963B]" />,
+              },
+            ] as const
+          ).map((cat) => {
+            const cfg = obstacleSettings[cat.id];
+            const isOff = cfg.count === 'none';
+            return (
+              <div
+                key={cat.id}
+                data-testid={`adv-obs-card-${cat.id}`}
+                style={{
+                  backgroundColor: palette.panelBg,
+                  borderColor: isOff
+                    ? palette.panelBorder
+                    : cfg.count === 'max' || cfg.size === 'giant'
+                      ? 'rgba(201, 150, 59, 0.42)'
+                      : palette.panelBorder,
+                }}
+                className="rounded-lg border px-2.5 py-2 flex flex-col gap-1.5 transition-colors duration-300"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="shrink-0">{cat.icon}</span>
+                    <span className="text-xs font-bold whitespace-nowrap">{cat.title}</span>
+                    <span
+                      className="hidden sm:inline text-[10.5px] truncate"
+                      style={{ color: palette.textMuted }}
+                    >
+                      · {cat.hint}
+                    </span>
+                  </div>
+                  <span
+                    data-testid={`adv-obs-summary-${cat.id}`}
+                    className="font-mono-tabular text-[10.5px] font-bold shrink-0 whitespace-nowrap"
+                    style={{ color: isOff ? palette.textMuted : '#C9963B' }}
+                  >
+                    {isOff
+                      ? 'Выкл'
+                      : `${OBSTACLE_COUNT_LABELS[cfg.count]} · ${OBSTACLE_SIZE_LABELS[cfg.size]}`}
+                  </span>
+                </div>
+
+                {/* Количество */}
+                <div className="flex items-center gap-2">
+                  <span
+                    className="w-[50px] shrink-0 text-[10.5px] font-semibold whitespace-nowrap"
+                    style={{ color: palette.textMuted }}
+                  >
+                    Кол-во
+                  </span>
+                  <div className="grid grid-cols-5 gap-1 flex-1">
+                    {OBSTACLE_COUNT_OPTIONS.map((opt) => {
+                      const active = cfg.count === opt.id;
+                      return (
+                        <LuxuryOptionButton
+                          key={opt.id}
+                          palette={palette}
+                          active={active}
+                          activeMode={opt.id === 'none' ? 'obsidian' : 'accent'}
+                          accentColor={playerColor}
+                          data-testid={`adv-obs-${cat.id}-count-${opt.id}`}
+                          onClick={() => {
+                            soundEngine.playClick(opt.id === 'none' ? 500 : 600);
+                            onChangeObstacleCount(cat.id, opt.id);
+                          }}
+                          className="py-1 px-1 text-[10.5px] font-semibold whitespace-nowrap"
+                        >
+                          {opt.label}
+                        </LuxuryOptionButton>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Размер массивов */}
+                <div
+                  className={`flex items-center gap-2 transition-opacity duration-250 ${
+                    isOff ? 'opacity-45' : 'opacity-100'
+                  }`}
+                >
+                  <span
+                    className="w-[50px] shrink-0 text-[10.5px] font-semibold whitespace-nowrap"
+                    style={{ color: palette.textMuted }}
+                  >
+                    Размер
+                  </span>
+                  <div className="grid grid-cols-4 gap-1 flex-1">
+                    {OBSTACLE_SIZE_OPTIONS.map((opt) => {
+                      const active = cfg.size === opt.id;
+                      return (
+                        <LuxuryOptionButton
+                          key={opt.id}
+                          palette={palette}
+                          active={active && !isOff}
+                          activeMode="obsidian"
+                          disabled={isOff}
+                          data-testid={`adv-obs-${cat.id}-size-${opt.id}`}
+                          onClick={() => {
+                            soundEngine.playClick(615);
+                            onChangeObstacleSize(cat.id, opt.id);
+                          }}
+                          className="py-1 px-1.5 text-[10.5px] font-semibold whitespace-nowrap"
+                        >
+                          {opt.label}
+                        </LuxuryOptionButton>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </SectionSurface>
 
       {/* 3. Участники сражения */}
       <SectionSurface

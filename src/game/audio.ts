@@ -2,8 +2,15 @@ class SoundEngine {
   private ctx: AudioContext | null = null;
   public muted = false;
   public volume = 70; // 0..100
-  private lastShotAt = 0;
-  private lastExplosionAt = 0;
+  private channelCooldowns = new Map<string, number>();
+
+  private canPlayChannel(channel: string, minGapMs: number): boolean {
+    const nowMs = performance.now();
+    const prev = this.channelCooldowns.get(channel) ?? 0;
+    if (nowMs - prev < minGapMs) return false;
+    this.channelCooldowns.set(channel, nowMs);
+    return true;
+  }
 
   private get gainScale(): number {
     if (this.muted || this.volume <= 0) return 0;
@@ -112,7 +119,6 @@ class SoundEngine {
     const vol = this.gainScale;
     if (!ctx || vol <= 0) return;
     const now = ctx.currentTime;
-    // Double tactical alert chime matching the double red triangle flash
     [0, 0.17].forEach((offset) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -151,9 +157,7 @@ class SoundEngine {
     const ctx = this.ensureContext();
     const vol = this.gainScale;
     if (!ctx || vol <= 0) return;
-    const nowMs = performance.now();
-    if (nowMs - this.lastShotAt < 45) return;
-    this.lastShotAt = nowMs;
+    if (!this.canPlayChannel(`shot_${kind}`, kind === 'light' ? 52 : 70)) return;
 
     const now = ctx.currentTime;
     const jitter = 0.92 + Math.random() * 0.16;
@@ -164,7 +168,7 @@ class SoundEngine {
       osc.type = 'sawtooth';
       osc.frequency.setValueAtTime(420 * jitter, now);
       osc.frequency.exponentialRampToValueAtTime(110, now + 0.055);
-      gain.gain.setValueAtTime(0.045 * vol, now);
+      gain.gain.setValueAtTime(0.042 * vol, now);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
       osc.connect(gain);
       gain.connect(ctx.destination);
@@ -203,13 +207,152 @@ class SoundEngine {
     }
   }
 
+  public playRicochet() {
+    const ctx = this.ensureContext();
+    const vol = this.gainScale;
+    if (!ctx || vol <= 0) return;
+    if (!this.canPlayChannel('ricochet', 95)) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const startFreq = 1650 + Math.random() * 550;
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(startFreq, now);
+    osc.frequency.exponentialRampToValueAtTime(720, now + 0.09);
+    gain.gain.setValueAtTime(0.055 * vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.1);
+  }
+
+  public playSalvo() {
+    const ctx = this.ensureContext();
+    const vol = this.gainScale;
+    if (!ctx || vol <= 0) return;
+    if (!this.canPlayChannel('salvo', 120)) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(260, now);
+    osc.frequency.exponentialRampToValueAtTime(90, now + 0.14);
+    gain.gain.setValueAtTime(0.075 * vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.16);
+  }
+
+  public playBombWhistle() {
+    const ctx = this.ensureContext();
+    const vol = this.gainScale;
+    if (!ctx || vol <= 0) return;
+    if (!this.canPlayChannel('bomb_whistle', 180)) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(920, now);
+    osc.frequency.exponentialRampToValueAtTime(290, now + 0.34);
+    gain.gain.setValueAtTime(0.045 * vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.36);
+  }
+
+  public playProIntercept() {
+    const ctx = this.ensureContext();
+    const vol = this.gainScale;
+    if (!ctx || vol <= 0) return;
+    if (!this.canPlayChannel('pro', 110)) return;
+    const now = ctx.currentTime;
+    [880, 1240].forEach((f, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(f, now + idx * 0.035);
+      osc.frequency.exponentialRampToValueAtTime(420, now + idx * 0.035 + 0.08);
+      gain.gain.setValueAtTime(0.07 * vol, now + idx * 0.035);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.035 + 0.09);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.035);
+      osc.stop(now + idx * 0.035 + 0.095);
+    });
+  }
+
+  public playNukeSiren() {
+    const ctx = this.ensureContext();
+    const vol = this.gainScale;
+    if (!ctx || vol <= 0) return;
+    if (!this.canPlayChannel('nuke_siren', 900)) return;
+    const now = ctx.currentTime;
+    [0, 0.36, 0.72].forEach((offset) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(340, now + offset);
+      osc.frequency.linearRampToValueAtTime(740, now + offset + 0.16);
+      osc.frequency.linearRampToValueAtTime(360, now + offset + 0.32);
+      gain.gain.setValueAtTime(0.085 * vol, now + offset);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.34);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + offset);
+      osc.stop(now + offset + 0.35);
+    });
+  }
+
+  public playNukeBlast() {
+    const ctx = this.ensureContext();
+    const vol = this.gainScale;
+    if (!ctx || vol <= 0) return;
+    if (!this.canPlayChannel('nuke_blast', 400)) return;
+    const now = ctx.currentTime;
+    const dur = 1.65;
+    const bufferSize = Math.floor(ctx.sampleRate * dur);
+    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / bufferSize, 1.15);
+    }
+    const noise = ctx.createBufferSource();
+    noise.buffer = buffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(480, now);
+    filter.frequency.exponentialRampToValueAtTime(48, now + dur);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.32 * vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    noise.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    noise.start(now);
+
+    const sub = ctx.createOscillator();
+    const subGain = ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(72, now);
+    sub.frequency.exponentialRampToValueAtTime(24, now + 1.2);
+    subGain.gain.setValueAtTime(0.24 * vol, now);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + 1.25);
+    sub.connect(subGain);
+    subGain.connect(ctx.destination);
+    sub.start(now);
+    sub.stop(now + 1.3);
+  }
+
   public playExplosion(heavy = false) {
     const ctx = this.ensureContext();
     const vol = this.gainScale;
     if (!ctx || vol <= 0) return;
-    const nowMs = performance.now();
-    if (!heavy && nowMs - this.lastExplosionAt < 75) return;
-    this.lastExplosionAt = nowMs;
+    if (!this.canPlayChannel(heavy ? 'exp_heavy' : 'exp_light', heavy ? 90 : 75)) return;
 
     const now = ctx.currentTime;
     const dur = heavy ? 0.55 : 0.22;

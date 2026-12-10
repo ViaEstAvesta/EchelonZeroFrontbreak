@@ -2,11 +2,14 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
+  Anchor,
   ArrowUpCircle,
   ChevronLeft,
   ChevronRight,
+  Compass,
   Crosshair,
   Eye,
+  EyeOff,
   FastForward,
   Flag,
   Hammer,
@@ -18,8 +21,10 @@ import {
   Pause,
   Plane,
   Play,
+  Radar,
   Radio,
   RefreshCw,
+  Rocket,
   Route,
   Settings,
   Shield,
@@ -30,10 +35,12 @@ import {
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   BUILDING_LIST,
   DIFFICULTY_LABELS,
+  DOCK_PAGE_TITLES,
   ECONOMY_TIERS,
   FORMATION_LABELS,
   TEAM_BADGE_COLORS,
@@ -42,6 +49,7 @@ import {
   UNIT_SPECS,
 } from '../game/catalog';
 import { GameEngine } from '../game/engine';
+import { HQ_BRANCH_LIST, HQ_BRANCH_SPECS, HQ_FINAL_SPECS } from '../game/hqTree';
 import { computeProductionHeadEta } from '../game/productionQueue';
 import { HQ_RALLY_MODES } from '../game/tacticalCommands';
 import { TACTICAL_PING_COLORS } from '../game/teamComms';
@@ -51,6 +59,8 @@ import {
   DockTab,
   FactionId,
   FormationType,
+  HqBranchId,
+  HqFinalId,
   HqHudInfo,
   HqRallyMode,
   HudNoticeItem,
@@ -93,6 +103,10 @@ interface GameHudProps {
   onSetHqRallyMode: (mode: HqRallyMode) => void;
   onClearHqRallyPoints: (mode?: HqRallyMode) => void;
   onUnload: () => void;
+  onSelectHqBranch?: (branch: HqBranchId) => void;
+  onSelectHqFinal?: (finalId: HqFinalId) => void;
+  onTriggerAbility?: () => void;
+  onCancelAbilityAim?: () => void;
   onExitToMenu?: () => void;
   chatHistoryOpen: boolean;
   onToggleChatHistory: () => void;
@@ -266,6 +280,10 @@ export function GameHud({
   onSetHqRallyMode,
   onClearHqRallyPoints,
   onUnload,
+  onSelectHqBranch,
+  onSelectHqFinal,
+  onTriggerAbility,
+  onCancelAbilityAim,
   onExitToMenu,
   chatHistoryOpen,
   onToggleChatHistory,
@@ -683,10 +701,26 @@ export function GameHud({
         ctx.fillRect(b.x * sx - 1.5, b.y * sy - 1.5, 3, 3);
       }
 
+      for (const pz of engine.proxyZones) {
+        const px = pz.x * sx;
+        const py = pz.y * sy;
+        const pr = Math.max(4, pz.radius * sx);
+        ctx.save();
+        ctx.strokeStyle = pz.sourceKind === 'orbital' ? '#2DD4BF' : '#22D3EE';
+        ctx.globalAlpha = 0.72;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([2.5, 2]);
+        ctx.beginPath();
+        ctx.arc(px, py, pr, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
       const isTeam = engine.isTeamBattle();
       const isNeutralObserver = engine.battleMode === 'observer';
       for (const u of engine.units) {
         if (u.hp <= 0 || u.boardedInId) continue;
+        if (engine.isUnitStealthedFromViewer(u)) continue;
         const ux = u.x * sx;
         const uy = u.y * sy;
         if (
@@ -765,6 +799,39 @@ export function GameHud({
         ctx.restore();
       }
 
+      if (engine.phase === 'playing' && engine.pendingNukes.length > 0) {
+        const t = performance.now();
+        for (const nk of engine.pendingNukes) {
+          if (nk.aborted) continue;
+          const nx = nk.x * sx;
+          const ny = nk.y * sy;
+          const pulse = (t * 0.0024) % 1;
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(nx, ny, 4 + pulse * 13, 0, Math.PI * 2);
+          ctx.strokeStyle = '#EF4444';
+          ctx.globalAlpha = (1 - pulse) * 0.95;
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+
+          ctx.globalAlpha = 0.65 + 0.35 * Math.sin(t * 0.02);
+          ctx.strokeStyle = '#FACC15';
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.moveTo(nx - 5, ny);
+          ctx.lineTo(nx + 5, ny);
+          ctx.moveTo(nx, ny - 5);
+          ctx.lineTo(nx, ny + 5);
+          ctx.stroke();
+
+          ctx.fillStyle = '#EF4444';
+          ctx.beginPath();
+          ctx.arc(nx, ny, 2.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
       const vw = (engine.viewport.width / engine.camera.zoom) * sx;
       const vh = (engine.viewport.height / engine.camera.zoom) * sy;
       const vx = engine.camera.x * sx - vw / 2;
@@ -790,13 +857,17 @@ export function GameHud({
 
   const slotKeys = ['Z', 'X', 'C', 'V', 'B', 'N'] as const;
   const allCategoryUnits = tab === 'build' ? [] : UNIT_LIST.filter((u) => u.category === tab);
-  const totalPages = tab === 'build' ? 1 : Math.max(1, Math.ceil(allCategoryUnits.length / 6));
+  const totalPages =
+    tab === 'build'
+      ? Math.max(1, Math.ceil(BUILDING_LIST.length / 6))
+      : Math.max(1, Math.ceil(allCategoryUnits.length / 6));
   const safePage = Math.max(0, Math.min(totalPages - 1, hud.dockPage));
   if (totalPages > 1) {
     lastPagedRef.current = { page: safePage, total: totalPages };
   }
   const shownPagination = totalPages > 1 ? { page: safePage, total: totalPages } : lastPagedRef.current;
   const visibleUnits = allCategoryUnits.slice(safePage * 6, safePage * 6 + 6);
+  const visibleBuildings = BUILDING_LIST.slice(safePage * 6, safePage * 6 + 6);
   const formationKeys: FormationType[] = ['line', 'column', 'wedge', 'dispersed', 'current'];
   const squadNums = [1, 2, 3, 4, 5, 6, 7, 8, 9];
   const selectedSquadSet = new Set<number>();
@@ -2299,6 +2370,28 @@ export function GameHud({
                 )}
               </div>
             )}
+            {hud.activeNukes && hud.activeNukes.length > 0 && (
+              <div className="flex flex-col gap-0.5 pt-1">
+                {hud.activeNukes.map((nk, i) => (
+                  <button
+                    key={`${nk.faction}-${i}`}
+                    type="button"
+                    data-testid="minimap-nuke-alert"
+                    onClick={() => engine.jumpCameraTo(nk.x, nk.y)}
+                    title="Нажмите, чтобы перейти к зоне наведения ТЯО"
+                    className="w-full px-1.5 py-0.5 rounded bg-[#7F1D1D] border border-[#EF4444]/85 text-[#FEF2F2] flex items-center justify-between gap-1 text-[9.5px] font-bold hover:brightness-110 active:scale-[0.98] transition-all cursor-pointer animate-pulse"
+                  >
+                    <span className="inline-flex items-center gap-1 truncate">
+                      <AlertTriangle className="w-2.5 h-2.5 text-[#FACC15] shrink-0" />
+                      <span>УДАР ТЯО</span>
+                    </span>
+                    <span className="font-mono-tabular text-[#FDE047] shrink-0">
+                      {nk.countdown.toFixed(1)}с
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Notification Ladder anchored directly UNDER Minimap (click-through!) */}
@@ -2673,7 +2766,7 @@ export function GameHud({
                   >
                     <Users className="w-3.5 h-3.5 shrink-0 hidden xl:inline-block" />
                     <span>
-                      Пехота<span className="hidden 2xl:inline"> (6)</span>
+                      Пехота<span className="hidden 2xl:inline"> (12)</span>
                     </span>
                     {renderKeyCap('Q', tab === 'infantry' ? 'onDark' : 'surface', true)}
                   </button>
@@ -2693,7 +2786,7 @@ export function GameHud({
                   >
                     <Truck className="w-3.5 h-3.5 shrink-0 hidden xl:inline-block" />
                     <span>
-                      Техника<span className="hidden 2xl:inline"> (8)</span>
+                      Техника<span className="hidden 2xl:inline"> (12)</span>
                     </span>
                     {renderKeyCap('E', tab === 'vehicle' ? 'onDark' : 'surface', true)}
                   </button>
@@ -2713,7 +2806,7 @@ export function GameHud({
                   >
                     <Plane className="w-3.5 h-3.5 shrink-0 hidden xl:inline-block" />
                     <span>
-                      ВВС<span className="hidden 2xl:inline"> (8)</span>
+                      ВВС<span className="hidden 2xl:inline"> (12)</span>
                     </span>
                     {renderKeyCap('R', tab === 'air' ? 'onDark' : 'surface', true)}
                   </button>
@@ -2727,13 +2820,13 @@ export function GameHud({
                       e.currentTarget.blur();
                       onSelectTab('build');
                     }}
-                    title="Стройка [F]"
+                    title="Стройка [F] — повторное нажатие перелистывает страницу"
                     style={{ color: tab === 'build' ? '#FFFFFF' : palette.textMuted }}
                     className="relative z-10 inline-flex items-center gap-0.5 xl:gap-1 px-1 xl:px-2 py-1 rounded-md text-[10.5px] xl:text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
                   >
                     <Hammer className="w-3.5 h-3.5 shrink-0 hidden xl:inline-block" />
                     <span>
-                      Стройка<span className="hidden 2xl:inline"> (6)</span>
+                      Стройка<span className="hidden 2xl:inline"> (12)</span>
                     </span>
                     {renderKeyCap('F', tab === 'build' ? 'onDark' : 'surface', true)}
                   </button>
@@ -2935,266 +3028,366 @@ export function GameHud({
               </div>
             )}
 
-            {/* Row 2: Units or Buildings Grid (6 fixed-height slots: Z X C V B N) */}
-            <div
-              key={`${tab}-${safePage}`}
-              className={pageDir === 'prev' ? 'hud-page-prev' : 'hud-page-next'}
-            >
-              {tab !== 'build' ? (
-                <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
-                  {visibleUnits.map((u, idx) => {
-                    const canAfford = !hud.playerHqDestroyed && hud.gold >= u.cost;
-                    const keyLabel = slotKeys[idx];
-                    const isSlotAnim =
-                      activeDockAnim &&
-                      activeDockAnim.tab === tab &&
-                      activeDockAnim.page === safePage &&
-                      activeDockAnim.slotIdx === idx;
-                    const isBatchBuy = Boolean(
-                      isSlotAnim && activeDockAnim.kind === 'buy' && activeDockAnim.isBatch
-                    );
-                    const queuedCount = isSlotAnim ? activeDockAnim.queuedCount ?? 0 : 0;
-                    const cardAnimClass = isSlotAnim
-                      ? activeDockAnim.kind === 'buy'
-                        ? activeDockAnim.isBatch
-                          ? 'hud-card-batch-buy'
-                          : 'hud-card-buy'
-                        : queuedCount > 0
-                          ? 'hud-card-queued'
-                          : 'hud-card-nogold'
-                      : '';
-                    const assignedSquad = hud.unitAutoSquad[u.id] ?? null;
-                    const isAutoMenuOpen = activeAutoSpecId === u.id;
-                    return (
-                      <div
-                        key={isSlotAnim ? `${u.id}-${activeDockAnim.nonce}` : u.id}
-                        data-autosquad-root={isAutoMenuOpen ? '1' : undefined}
-                        className={`relative rounded-lg hud-unit-card-shell ${cardAnimClass} ${
-                          hud.playerHqDestroyed ? 'is-disabled' : ''
-                        }`}
-                      >
+            {/* Row 2: Subclass Header + Units or Buildings Grid (6 fixed-height slots: Z X C V B N) */}
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center justify-between gap-2 px-0.5 text-[10px] font-semibold">
+                <span
+                  data-testid="dock-page-subtitle"
+                  className="truncate tracking-wide uppercase"
+                  style={{ color: palette.textMuted }}
+                >
+                  {DOCK_PAGE_TITLES[tab]?.[safePage] ?? DOCK_PAGE_TITLES[tab]?.[0]}
+                </span>
+                <span className="font-mono-tabular shrink-0" style={{ color: palette.textMuted }}>
+                  Штаб Ур. {hud.econLevel + 1}/6
+                </span>
+              </div>
+
+              <div
+                key={`${tab}-${safePage}`}
+                className={pageDir === 'prev' ? 'hud-page-prev' : 'hud-page-next'}
+              >
+                {tab !== 'build' ? (
+                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+                    {visibleUnits.map((u, idx) => {
+                      const reqLevel = u.requiredEconLevel ?? 0;
+                      const levelLocked = hud.econLevel < reqLevel;
+                      const canAfford = !hud.playerHqDestroyed && !levelLocked && hud.gold >= u.cost;
+                      const keyLabel = slotKeys[idx];
+                      const isSlotAnim =
+                        activeDockAnim &&
+                        activeDockAnim.tab === tab &&
+                        activeDockAnim.page === safePage &&
+                        activeDockAnim.slotIdx === idx;
+                      const isBatchBuy = Boolean(
+                        isSlotAnim && activeDockAnim.kind === 'buy' && activeDockAnim.isBatch
+                      );
+                      const queuedCount = isSlotAnim ? activeDockAnim.queuedCount ?? 0 : 0;
+                      const cardAnimClass = isSlotAnim
+                        ? activeDockAnim.kind === 'buy'
+                          ? activeDockAnim.isBatch
+                            ? 'hud-card-batch-buy'
+                            : 'hud-card-buy'
+                          : queuedCount > 0
+                            ? 'hud-card-queued'
+                            : 'hud-card-nogold'
+                        : '';
+                      const assignedSquad = hud.unitAutoSquad[u.id] ?? null;
+                      const isAutoMenuOpen = activeAutoSpecId === u.id;
+                      const roleTag = u.isSignaler
+                        ? 'Связной'
+                        : u.isStealth
+                          ? 'Скрытный'
+                          : u.requiresDeploy
+                            ? 'Осадная'
+                            : u.healAuraRadius
+                              ? 'Лечение'
+                              : u.canRepair
+                                ? 'Ремонт'
+                                : u.transportCapacity
+                                  ? `Десант (${u.transportCapacity})`
+                                  : u.damageType === 'thermal'
+                                    ? 'Термобар'
+                                    : u.damageType === 'aa'
+                                      ? 'ПВО'
+                                      : u.damageType === 'explosive' && u.arcing
+                                        ? 'Арт/Фугас'
+                                        : u.damageType === 'ap'
+                                          ? 'ПТ/Броня'
+                                          : u.subType === 'plane'
+                                            ? 'Самолёт'
+                                            : u.subType === 'attack_heli'
+                                              ? 'Вертолёт'
+                                              : u.subType === 'car'
+                                                ? 'Разведка'
+                                                : u.subType === 'tank'
+                                                  ? 'Танк'
+                                                  : 'Стрелковый';
+                      return (
+                        <div
+                          key={isSlotAnim ? `${u.id}-${activeDockAnim.nonce}` : u.id}
+                          data-autosquad-root={isAutoMenuOpen ? '1' : undefined}
+                          className={`relative rounded-lg hud-unit-card-shell ${cardAnimClass} ${
+                            hud.playerHqDestroyed ? 'is-disabled' : ''
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            data-testid={`dock-slot-${idx}`}
+                            disabled={hud.playerHqDestroyed}
+                            onClick={(e) => {
+                              e.currentTarget.blur();
+                              onSpawnUnit(u.id, e.shiftKey);
+                            }}
+                            title={
+                              hud.playerHqDestroyed
+                                ? 'Найм невозможен: штаб разрушен'
+                                : levelLocked
+                                  ? `${u.name} (${u.cost} з) — требуется штаб ур. ${reqLevel + 1}`
+                                  : `${u.name} (${u.cost} з) [${keyLabel}] — нанять 1 (при нехватке золота — в очередь), [Shift+${keyLabel}] ×5 · ${u.role}. Силён: ${u.strengths}. Слаб: ${u.weaknesses}`
+                            }
+                            style={{
+                              backgroundColor: canAfford ? palette.panelBg : palette.panelSubBg,
+                              borderColor: isBatchBuy
+                                ? '#F59E0B'
+                                : queuedCount > 0
+                                  ? '#E5B55C'
+                                  : palette.panelBorder,
+                              color: palette.textPrimary,
+                            }}
+                            className={`relative w-full overflow-visible min-h-[54px] flex flex-col items-start justify-between p-2 rounded-lg border text-left transition-[background-color,border-color,box-shadow,opacity] duration-150 ${
+                              hud.playerHqDestroyed
+                                ? 'opacity-45 cursor-not-allowed'
+                                : levelLocked
+                                  ? 'opacity-55 hover:opacity-75 cursor-pointer'
+                                  : canAfford
+                                    ? 'cursor-pointer'
+                                    : 'opacity-75 hover:opacity-95 cursor-pointer'
+                            }`}
+                          >
+                            {isBatchBuy && (
+                              <span
+                                data-testid="dock-batch-pop"
+                                className="hud-batch-pop pointer-events-none absolute -top-3 right-1 z-20 px-1.5 py-0.5 rounded-md bg-[#14161A] text-[#FCD34D] border border-[#F59E0B]/70 font-mono-tabular text-[10px] font-extrabold leading-none shadow-md"
+                              >
+                                +{activeDockAnim?.count ?? 5}
+                              </span>
+                            )}
+                            {queuedCount > 0 && (
+                              <span
+                                data-testid="dock-queued-pop"
+                                className="hud-batch-pop pointer-events-none absolute -top-3 left-1 z-20 px-1.5 py-0.5 rounded-md bg-[#14161A] text-[#FDE68A] border border-[#E5B55C]/75 font-mono-tabular text-[9.5px] font-extrabold leading-none shadow-md"
+                              >
+                                +{queuedCount} оч.
+                              </span>
+                            )}
+                            <div className="w-full flex items-center justify-between gap-1">
+                              <span className="text-[11px] font-bold truncate">{u.shortName}</span>
+                              {levelLocked ? (
+                                <span
+                                  data-testid={`dock-lock-${u.id}`}
+                                  className="inline-flex items-center gap-0.5 font-mono-tabular text-[10px] font-bold text-[#F59E0B] shrink-0"
+                                >
+                                  <Lock className="w-2.5 h-2.5" />
+                                  <span>Ур.{reqLevel + 1}</span>
+                                </span>
+                              ) : (
+                                <span
+                                  className={`font-mono-tabular text-[11px] font-bold ${
+                                    canAfford ? 'text-[#D97706]' : 'text-[#EF4444]/85'
+                                  }`}
+                                >
+                                  {u.cost}
+                                </span>
+                              )}
+                            </div>
+                            <div className="w-full flex items-center justify-between gap-1 mt-1 min-h-[17px] pr-[26px]">
+                              <span
+                                className="text-[10px] truncate"
+                                style={{ color: palette.textMuted }}
+                              >
+                                {roleTag}
+                              </span>
+                              {keyLabel && renderKeyCap(keyLabel, 'surface', false)}
+                            </div>
+                          </button>
+
+                          {/* Compact Auto-Squad Tag Badge (bottom-right of unit card, aligned with Z..N cap) */}
+                          <button
+                            ref={(el) => {
+                              autoSquadBtnRefs.current[u.id] = el;
+                            }}
+                            type="button"
+                            data-testid={`unit-autosquad-${u.id}`}
+                            data-autosquad-badge="1"
+                            data-autosquad-root="1"
+                            data-autosquad-spec={u.id}
+                            disabled={hud.playerHqDestroyed}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              e.currentTarget.blur();
+                              if (isAutoMenuOpen) {
+                                closeAutoSquadMenu();
+                              } else {
+                                openAutoSquadForBtn(u.id, e.currentTarget);
+                              }
+                            }}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              onSetUnitAutoSquad(u.id, null);
+                              if (isAutoMenuOpen) closeAutoSquadMenu();
+                            }}
+                            title={`Авто-отряд для «${u.shortName}»: ${
+                              assignedSquad ? `#${assignedSquad}` : 'не задан'
+                            } · ЛКМ — выбрать (— или 1–9) · ПКМ — сбросить · Колесо — сменить`}
+                            style={
+                              assignedSquad !== null
+                                ? {
+                                    backgroundColor: '#14161A',
+                                    borderColor: isAutoMenuOpen ? hud.playerColor : '#E5B55C',
+                                    color: '#FCD34D',
+                                    boxShadow: isAutoMenuOpen
+                                      ? `0 0 0 1.5px ${hud.playerColor}80`
+                                      : undefined,
+                                  }
+                                : {
+                                    backgroundColor: palette.panelSubBg,
+                                    borderColor: isAutoMenuOpen
+                                      ? hud.playerColor
+                                      : palette.panelBorder,
+                                    color: palette.textMuted,
+                                    boxShadow: isAutoMenuOpen
+                                      ? `0 0 0 1.5px ${hud.playerColor}66`
+                                      : undefined,
+                                  }
+                            }
+                            className={`hud-autosquad-btn absolute bottom-[6px] right-[6px] z-10 h-[17px] min-w-[22px] px-1 rounded border font-mono-tabular text-[9.5px] font-extrabold leading-none flex items-center justify-center ${
+                              hud.playerHqDestroyed
+                                ? 'opacity-40 cursor-not-allowed'
+                                : 'cursor-pointer'
+                            }`}
+                          >
+                            <span key={assignedSquad ?? 'none'} className="hud-autosquad-pop">
+                              {assignedSquad !== null ? `#${assignedSquad}` : '—'}
+                            </span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+                    {visibleBuildings.map((b, idx) => {
+                      const active = hud.buildMode === b.id;
+                      const reqLevel = b.requiredEconLevel ?? 0;
+                      const levelLocked = hud.econLevel < reqLevel;
+                      const builtCount = hud.buildingCounts?.[b.id] ?? 0;
+                      const atLimit = b.maxPerFaction !== undefined && builtCount >= b.maxPerFaction;
+                      const canAfford = !hud.playerHqDestroyed && !levelLocked && !atLimit && hud.gold >= b.cost;
+                      const keyLabel = slotKeys[idx];
+                      const roleTag =
+                        b.garrisonCapacity > 0
+                          ? `Гарнизон: ${b.garrisonCapacity}`
+                          : b.id === 'extractor'
+                            ? '+1.5 з/с · Взрыв'
+                            : b.id === 'relay_post'
+                              ? 'Сфера влияния'
+                              : b.id === 'radar_station'
+                                ? 'РЛС · 425px'
+                                : b.repairsVehicles
+                                  ? 'Рембаза'
+                                  : b.id === 'artillery_pos'
+                                    ? 'Гаубица · 560'
+                                    : b.id === 'pro_station'
+                                      ? 'Купол ПРО'
+                                      : b.id === 'missile_silo'
+                                        ? `ПКР · ${b.launchCost ?? 40}з`
+                                        : b.id === 'nuke_silo'
+                                          ? `ТЯО · ${b.launchCost ?? 120}з`
+                                          : b.attackType === 'aa'
+                                            ? 'ПВО-башня'
+                                            : b.attackType === 'ap'
+                                              ? 'ПТ-пушка'
+                                              : b.attackDamage > 0
+                                                ? 'Пулемёт ДОТ'
+                                                : 'Укрепление';
+                      return (
                         <button
+                          key={b.id}
                           type="button"
                           data-testid={`dock-slot-${idx}`}
                           disabled={hud.playerHqDestroyed}
                           onClick={(e) => {
                             e.currentTarget.blur();
-                            onSpawnUnit(u.id, e.shiftKey);
+                            onSelectBuild(b.id);
                           }}
                           title={
                             hud.playerHqDestroyed
-                              ? 'Найм невозможен: штаб разрушен'
-                              : `${u.name} (${u.cost} з) [${keyLabel}] — нанять 1 (при нехватке золота — в очередь), [Shift+${keyLabel}] ×5 · ${u.role}. Силён: ${u.strengths}. Слаб: ${u.weaknesses}`
+                              ? 'Строительство невозможно: штаб разрушен'
+                              : levelLocked
+                                ? `${b.name} (${b.cost} з) — требуется штаб ур. ${reqLevel + 1}`
+                                : atLimit
+                                  ? `${b.name} — достигнут лимит (${builtCount}/${b.maxPerFaction})`
+                                  : `${b.name} (${b.cost} з, ${b.buildTime}с) [${keyLabel}]: ${b.description}`
                           }
-                          style={{
-                            backgroundColor: canAfford ? palette.panelBg : palette.panelSubBg,
-                            borderColor: isBatchBuy
-                              ? '#F59E0B'
-                              : queuedCount > 0
-                                ? '#E5B55C'
-                                : palette.panelBorder,
-                            color: palette.textPrimary,
-                          }}
-                          className={`relative w-full overflow-visible min-h-[54px] flex flex-col items-start justify-between p-2 rounded-lg border text-left transition-[background-color,border-color,box-shadow,opacity] duration-150 ${
-                            hud.playerHqDestroyed
-                              ? 'opacity-45 cursor-not-allowed'
-                              : canAfford
-                                ? 'cursor-pointer'
-                                : 'opacity-75 hover:opacity-95 cursor-pointer'
-                          }`}
-                        >
-                          {isBatchBuy && (
-                            <span
-                              data-testid="dock-batch-pop"
-                              className="hud-batch-pop pointer-events-none absolute -top-3 right-1 z-20 px-1.5 py-0.5 rounded-md bg-[#14161A] text-[#FCD34D] border border-[#F59E0B]/70 font-mono-tabular text-[10px] font-extrabold leading-none shadow-md"
-                            >
-                              +{activeDockAnim?.count ?? 5}
-                            </span>
-                          )}
-                          {queuedCount > 0 && (
-                            <span
-                              data-testid="dock-queued-pop"
-                              className="hud-batch-pop pointer-events-none absolute -top-3 left-1 z-20 px-1.5 py-0.5 rounded-md bg-[#14161A] text-[#FDE68A] border border-[#E5B55C]/75 font-mono-tabular text-[9.5px] font-extrabold leading-none shadow-md"
-                            >
-                              +{queuedCount} оч.
-                            </span>
-                          )}
-                          <div className="w-full flex items-center justify-between gap-1">
-                            <span className="text-[11px] font-bold truncate">{u.shortName}</span>
-                            <span
-                              className={`font-mono-tabular text-[11px] font-bold ${
-                                canAfford ? 'text-[#D97706]' : 'text-[#EF4444]/85'
-                              }`}
-                            >
-                              {u.cost}
-                            </span>
-                          </div>
-                          <div className="w-full flex items-center justify-between gap-1 mt-1 min-h-[17px] pr-[26px]">
-                            <span
-                              className="text-[10px] truncate"
-                              style={{ color: palette.textMuted }}
-                            >
-                              {u.category === 'infantry'
-                                ? u.canRepair
-                                  ? 'Огнемёт/Рем'
-                                  : u.damageType === 'aa'
-                                    ? 'ПВО'
-                                    : u.damageType === 'ap'
-                                      ? 'Бронебой'
-                                      : 'Стрелковый'
-                                : u.transportCapacity
-                                  ? `Десант (${u.transportCapacity})`
-                                  : u.subType === 'plane'
-                                    ? 'Самолёт'
-                                    : u.subType === 'attack_heli'
-                                      ? 'Вертолёт'
-                                      : u.subType === 'car'
-                                        ? 'Машина'
-                                        : 'Танк'}
-                            </span>
-                            {keyLabel && renderKeyCap(keyLabel, 'surface', false)}
-                          </div>
-                        </button>
-
-                        {/* Compact Auto-Squad Tag Badge (bottom-right of unit card, aligned with Z..N cap) */}
-                        <button
-                          ref={(el) => {
-                            autoSquadBtnRefs.current[u.id] = el;
-                          }}
-                          type="button"
-                          data-testid={`unit-autosquad-${u.id}`}
-                          data-autosquad-badge="1"
-                          data-autosquad-root="1"
-                          data-autosquad-spec={u.id}
-                          disabled={hud.playerHqDestroyed}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            e.currentTarget.blur();
-                            if (isAutoMenuOpen) {
-                              closeAutoSquadMenu();
-                            } else {
-                              openAutoSquadForBtn(u.id, e.currentTarget);
-                            }
-                          }}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            onSetUnitAutoSquad(u.id, null);
-                            if (isAutoMenuOpen) closeAutoSquadMenu();
-                          }}
-                          title={`Авто-отряд для «${u.shortName}»: ${
-                            assignedSquad ? `#${assignedSquad}` : 'не задан'
-                          } · ЛКМ — выбрать (— или 1–9) · ПКМ — сбросить · Колесо — сменить`}
                           style={
-                            assignedSquad !== null
+                            active
                               ? {
-                                  backgroundColor: '#14161A',
-                                  borderColor: isAutoMenuOpen ? hud.playerColor : '#E5B55C',
-                                  color: '#FCD34D',
-                                  boxShadow: isAutoMenuOpen
-                                    ? `0 0 0 1.5px ${hud.playerColor}80`
-                                    : undefined,
+                                  backgroundColor: hud.playerColor,
+                                  color: '#FFFFFF',
+                                  borderColor: hud.playerColor,
+                                  boxShadow: `0 4px 12px -3px ${hud.playerColor}77`,
                                 }
                               : {
-                                  backgroundColor: palette.panelSubBg,
-                                  borderColor: isAutoMenuOpen
-                                    ? hud.playerColor
-                                    : palette.panelBorder,
-                                  color: palette.textMuted,
-                                  boxShadow: isAutoMenuOpen
-                                    ? `0 0 0 1.5px ${hud.playerColor}66`
-                                    : undefined,
+                                  backgroundColor: canAfford ? palette.panelBg : palette.panelSubBg,
+                                  color: palette.textPrimary,
+                                  borderColor: atLimit ? 'rgba(239, 68, 68, 0.45)' : palette.panelBorder,
                                 }
                           }
-                          className={`hud-autosquad-btn absolute bottom-[6px] right-[6px] z-10 h-[17px] min-w-[22px] px-1 rounded border font-mono-tabular text-[9.5px] font-extrabold leading-none flex items-center justify-center ${
+                          className={`min-h-[54px] flex flex-col items-start justify-between p-2 rounded-lg border text-left transition-all duration-150 ${
                             hud.playerHqDestroyed
-                              ? 'opacity-40 cursor-not-allowed'
-                              : 'cursor-pointer'
+                              ? 'opacity-45 cursor-not-allowed'
+                              : levelLocked || atLimit
+                                ? 'opacity-55 hover:opacity-75 cursor-pointer'
+                                : !active && !canAfford
+                                  ? 'opacity-65 cursor-pointer'
+                                  : 'hover:-translate-y-[1px] active:scale-[0.97] cursor-pointer'
                           }`}
                         >
-                          <span key={assignedSquad ?? 'none'} className="hud-autosquad-pop">
-                            {assignedSquad !== null ? `#${assignedSquad}` : '—'}
-                          </span>
+                          <div className="w-full flex items-center justify-between gap-1">
+                            <span className="text-[11px] font-bold truncate">{b.shortName}</span>
+                            {levelLocked ? (
+                              <span
+                                data-testid={`dock-lock-${b.id}`}
+                                className="inline-flex items-center gap-0.5 font-mono-tabular text-[10px] font-bold text-[#F59E0B] shrink-0"
+                              >
+                                <Lock className="w-2.5 h-2.5" />
+                                <span>Ур.{reqLevel + 1}</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 shrink-0">
+                                {b.maxPerFaction !== undefined && (
+                                  <span
+                                    data-testid={`dock-limit-${b.id}`}
+                                    className="font-mono-tabular text-[9px] font-bold px-1 rounded"
+                                    style={{
+                                      backgroundColor: active
+                                        ? 'rgba(255,255,255,0.2)'
+                                        : atLimit
+                                          ? 'rgba(239,68,68,0.18)'
+                                          : palette.panelSubBg,
+                                      color: active ? '#FFFFFF' : atLimit ? '#EF4444' : palette.textMuted,
+                                    }}
+                                  >
+                                    {builtCount}/{b.maxPerFaction}
+                                  </span>
+                                )}
+                                <span
+                                  className={`font-mono-tabular text-[11px] font-bold ${
+                                    active ? 'text-white' : canAfford ? 'text-[#D97706]' : 'text-[#EF4444]/75'
+                                  }`}
+                                >
+                                  {b.cost}
+                                </span>
+                              </span>
+                            )}
+                          </div>
+                          <div className="w-full flex items-center justify-between gap-1 mt-1 min-h-[16px]">
+                            <span
+                              className="text-[10px] truncate"
+                              style={{ color: active ? 'rgba(255,255,255,0.9)' : palette.textMuted }}
+                            >
+                              {roleTag}
+                            </span>
+                            {keyLabel && renderKeyCap(keyLabel, active ? 'onDark' : 'surface', false)}
+                          </div>
                         </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
-                  {BUILDING_LIST.map((b, idx) => {
-                    const active = hud.buildMode === b.id;
-                    const canAfford = !hud.playerHqDestroyed && hud.gold >= b.cost;
-                    const keyLabel = slotKeys[idx];
-                    return (
-                      <button
-                        key={b.id}
-                        type="button"
-                        data-testid={`dock-slot-${idx}`}
-                        disabled={hud.playerHqDestroyed}
-                        onClick={(e) => {
-                          e.currentTarget.blur();
-                          onSelectBuild(b.id);
-                        }}
-                        title={
-                          hud.playerHqDestroyed
-                            ? 'Строительство невозможно: штаб разрушен'
-                            : `${b.name} (${b.cost} з) [${keyLabel}]: ${b.description}`
-                        }
-                        style={
-                          active
-                            ? {
-                                backgroundColor: hud.playerColor,
-                                color: '#FFFFFF',
-                                borderColor: hud.playerColor,
-                                boxShadow: `0 4px 12px -3px ${hud.playerColor}77`,
-                              }
-                            : {
-                                backgroundColor: canAfford ? palette.panelBg : palette.panelSubBg,
-                                color: palette.textPrimary,
-                                borderColor: palette.panelBorder,
-                              }
-                        }
-                        className={`min-h-[52px] flex flex-col items-start justify-between p-2 rounded-lg border text-left transition-all duration-150 ${
-                          hud.playerHqDestroyed
-                            ? 'opacity-45 cursor-not-allowed'
-                            : !active && !canAfford
-                              ? 'opacity-65 cursor-pointer'
-                              : 'hover:-translate-y-[1px] active:scale-[0.97] cursor-pointer'
-                        }`}
-                      >
-                        <div className="w-full flex items-center justify-between gap-1">
-                          <span className="text-[11px] font-bold truncate">{b.shortName}</span>
-                          <span
-                            className={`font-mono-tabular text-[11px] font-bold ${
-                              active ? 'text-white' : canAfford ? 'text-[#D97706]' : 'text-[#EF4444]/75'
-                            }`}
-                          >
-                            {b.cost}
-                          </span>
-                        </div>
-                        <div className="w-full flex items-center justify-between gap-1 mt-1 min-h-[16px]">
-                          <span
-                            className="text-[10px] truncate"
-                            style={{ color: active ? 'rgba(255,255,255,0.9)' : palette.textMuted }}
-                          >
-                            {b.garrisonCapacity > 0
-                              ? `Гарнизон: ${b.garrisonCapacity}`
-                              : b.repairsVehicles
-                                ? 'Ремонт техники'
-                                : b.attackDamage > 0
-                                  ? 'Зенитная турель'
-                                  : b.blocksVehicles
-                                    ? 'Барьер техники'
-                                    : 'Укрытие пехоты'}
-                          </span>
-                          {keyLabel && renderKeyCap(keyLabel, active ? 'onDark' : 'surface', false)}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
             </div>
           </div>
@@ -3259,15 +3452,81 @@ export function GameHud({
             </div>
           )}
 
+          {!isObserverMode && hud.abilityAimMode && hud.phase === 'playing' && (() => {
+            const isStrikeMode =
+              hud.abilityAimMode === 'tactical_missile' ||
+              hud.abilityAimMode === 'silo_missile' ||
+              hud.abilityAimMode === 'silo_nuke';
+            const isNukeMode = hud.abilityAimMode === 'silo_nuke';
+            return (
+              <div
+                data-testid="hud-ability-aim-banner"
+                style={{
+                  backgroundColor: isStrikeMode
+                    ? palette.isDark
+                      ? 'rgba(46, 16, 18, 0.94)'
+                      : 'rgba(254, 242, 242, 0.96)'
+                    : palette.isDark
+                      ? 'rgba(11, 28, 36, 0.94)'
+                      : 'rgba(240, 253, 250, 0.96)',
+                  borderColor: isNukeMode
+                    ? 'rgba(250, 204, 21, 0.78)'
+                    : isStrikeMode
+                      ? 'rgba(239, 68, 68, 0.65)'
+                      : 'rgba(20, 184, 166, 0.6)',
+                  color: palette.textPrimary,
+                }}
+                className="hud-notice-in pointer-events-auto w-full px-2.5 py-1.5 rounded-lg border shadow-md backdrop-blur-sm flex items-center justify-between gap-1.5 text-[10.5px] font-semibold"
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {isNukeMode ? (
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[#FACC15]" />
+                  ) : isStrikeMode ? (
+                    <Rocket className="w-3.5 h-3.5 shrink-0 text-[#EF4444]" />
+                  ) : (
+                    <Radar className="w-3.5 h-3.5 shrink-0 text-[#14B8A6]" />
+                  )}
+                  <span className="truncate">
+                    {hud.abilityAimMode === 'silo_nuke'
+                      ? 'ТЯО: кликните ЛКМ СТРОГО внутри активной Прокси-зоны'
+                      : hud.abilityAimMode === 'silo_missile'
+                        ? 'ПКР: кликните ЛКМ по цели (920px или Прокси-зона)'
+                        : hud.abilityAimMode === 'tactical_missile'
+                          ? 'Кликните ЛКМ по цели для удара ракетой'
+                          : hud.abilityAimMode === 'orbital'
+                            ? 'ЛКМ по карте: Орбитальный скан (15с)'
+                            : 'ЛКМ по карте: развернуть Прокси-зону'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="ability-aim-cancel-btn"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    onCancelAbilityAim?.();
+                  }}
+                  style={{
+                    backgroundColor: palette.panelSubBg,
+                    color: palette.textMuted,
+                    borderColor: palette.panelBorder,
+                  }}
+                  className="px-2 py-0.5 rounded border text-[10px] font-semibold hover:opacity-90 active:scale-95 transition-all cursor-pointer shrink-0"
+                >
+                  Отмена
+                </button>
+              </div>
+            );
+          })()}
+
           <div
             data-testid="hud-inspector"
             style={panelStyle}
-            className="hud-enter-bottom-2 pointer-events-auto w-full max-h-[340px] border rounded-xl p-2.5 sm:p-3 shadow-md flex flex-col gap-1.5 overflow-hidden"
+            className="hud-enter-bottom-2 pointer-events-auto w-full max-h-[372px] border rounded-xl p-2.5 sm:p-3 shadow-md flex flex-col gap-1.5 overflow-hidden"
           >
           {hud.selectedSummary ? (
             <div
               key={`${hud.selectedSummary.kind ?? 'sel'}-${hud.selectedSummary.title}`}
-              className="hud-inspector-swap flex flex-col gap-1.5 min-h-0"
+              className="hud-inspector-swap flex flex-col gap-1.5 min-h-0 overflow-y-auto hud-scroll-y pr-0.5"
             >
               {/* Header + Live HP */}
               <div className="flex items-start justify-between gap-2">
@@ -3309,6 +3568,36 @@ export function GameHud({
                 trackColor={palette.panelSubBg}
                 heightClass="h-1.5"
               />
+
+              {/* Construction Progress Bar (Buildings under construction) */}
+              {hud.selectedSummary.underConstruction && (
+                <div
+                  data-testid="inspector-build-progress"
+                  className="flex flex-col gap-1 pt-0.5"
+                >
+                  <div className="flex items-center justify-between text-[10px] font-semibold">
+                    <span className="text-[#F59E0B] flex items-center gap-1">
+                      <Hammer className="w-3 h-3" />
+                      <span>Возведение объекта</span>
+                    </span>
+                    <span className="font-mono-tabular text-[#F59E0B]">
+                      {Math.round((hud.selectedSummary.buildProgress ?? 0) * 100)}%
+                    </span>
+                  </div>
+                  <div
+                    className="h-1.5 w-full rounded-sm overflow-hidden"
+                    style={{ backgroundColor: palette.panelSubBg }}
+                  >
+                    <div
+                      className="h-full rounded-sm transition-all duration-200"
+                      style={{
+                        width: `${Math.round((hud.selectedSummary.buildProgress ?? 0) * 100)}%`,
+                        backgroundColor: '#F59E0B',
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
 
               {/* State 3: Multi-Unit Grouped Composition Chips (clickable to isolate type!) */}
               {hud.selectedSummary.kind === 'group' &&
@@ -3379,7 +3668,14 @@ export function GameHud({
               {/* State 2: Compact Unit / Building / HQ Stats */}
               {(hud.selectedSummary.damage !== undefined ||
                 hud.selectedSummary.armorClassLabel ||
+                hud.selectedSummary.skyAltitudeLabel ||
+                hud.selectedSummary.isStealth ||
+                hud.selectedSummary.hqTerritoryRadius !== undefined ||
                 hud.selectedSummary.passengersCap ||
+                hud.selectedSummary.cargoLabel ||
+                hud.selectedSummary.radarBoosted ||
+                hud.selectedSummary.ewJammed ||
+                hud.selectedSummary.siloCooldown !== undefined ||
                 hud.selectedSummary.garrisonCap) && (
                 <div
                   className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10.5px] pt-1 border-t"
@@ -3413,22 +3709,135 @@ export function GameHud({
                       Броня: <strong>{hud.selectedSummary.armorClassLabel}</strong>
                     </span>
                   )}
-                  {hud.selectedSummary.inCover && (
-                    <span className="text-[#10B981] font-semibold">В укрытии</span>
+                  {hud.selectedSummary.skyAltitudeLabel && (
+                    <span
+                      data-testid="inspector-sky-altitude"
+                      className="font-semibold"
+                      style={{ color: palette.isDark ? '#67E8F9' : '#0284C7' }}
+                    >
+                      Эшелон: {hud.selectedSummary.skyAltitudeLabel}
+                    </span>
+                  )}
+                  {hud.selectedSummary.isStealth && (
+                    <span
+                      data-testid="inspector-stealth-status"
+                      className="inline-flex items-center gap-1 font-semibold"
+                      style={{
+                        color: hud.selectedSummary.stealthRevealed ? '#EF4444' : '#38BDF8',
+                      }}
+                    >
+                      {hud.selectedSummary.stealthRevealed ? (
+                        <Eye className="w-3 h-3" />
+                      ) : (
+                        <EyeOff className="w-3 h-3" />
+                      )}
+                      <span>
+                        {hud.selectedSummary.stealthRevealed ? 'Раскрыт!' : 'Скрыт в тени'}
+                      </span>
+                    </span>
+                  )}
+                  {hud.selectedSummary.hqTerritoryRadius !== undefined && (
+                    <span>
+                      Сфера:{' '}
+                      <strong className="font-mono-tabular">
+                        {hud.selectedSummary.hqTerritoryRadius}px
+                      </strong>
+                    </span>
+                  )}
+                  {hud.selectedSummary.inCover && (() => {
+                    const pct = Math.round((hud.selectedSummary.coverBonus ?? 0.25) * 100);
+                    const kind = hud.selectedSummary.coverKind;
+                    const label =
+                      kind === 'bunker'
+                        ? `Блиндаж (-${pct}%)`
+                        : kind === 'forest'
+                          ? `Лес (-${pct}%)`
+                          : kind === 'crater'
+                            ? `Кратер (-${pct}%)`
+                            : kind === 'ruins'
+                              ? `Руины (-${pct}%)`
+                              : kind === 'rubble'
+                                ? `Камни (-${pct}%)`
+                                : `Укрытие (-${pct}%)`;
+                    const tip =
+                      kind === 'bunker'
+                        ? `Гарнизон укрепления: входящий урон снижен на ${pct}%`
+                        : kind === 'forest'
+                          ? `Лесной массив: пехота получает -${pct}% прямого урона (выжигается огнём и тяжёлыми снарядами)`
+                          : kind === 'crater'
+                            ? `Крупная воронка: пехота получает -${pct}% урона от пуль и прямого огня`
+                            : kind === 'ruins'
+                              ? `Руины строения: пехота получает -${pct}% защиты от прямого огня`
+                              : `Каменная россыпь: пехота получает -${pct}% защиты от прямого огня`;
+                    return (
+                      <span
+                        data-testid="inspector-cover-badge"
+                        title={tip}
+                        className="text-[#10B981] font-semibold cursor-help"
+                      >
+                        {label}
+                      </span>
+                    );
+                  })()}
+                  {hud.selectedSummary.inForest && !hud.selectedSummary.inCover && (
+                    <span
+                      data-testid="inspector-forest-slow"
+                      title="Лесной массив: техника движется через лес с замедлением 40%"
+                      className="font-semibold cursor-help"
+                      style={{ color: palette.isDark ? '#FBBF24' : '#B45309' }}
+                    >
+                      Сквозь лес (-40% скор.)
+                    </span>
+                  )}
+                  {hud.selectedSummary.inShallows && (
+                    <span
+                      data-testid="inspector-shallows-slow"
+                      title="Мелководье / брод: наземные подразделения замедляются на 25%"
+                      className="font-semibold cursor-help"
+                      style={{ color: palette.isDark ? '#38BDF8' : '#0284C7' }}
+                    >
+                      Брод (-25% скор.)
+                    </span>
                   )}
                   {hud.selectedSummary.onPlateau && (
-                    <span style={{ color: hud.playerColor }} className="font-semibold">
+                    <span
+                      title="Возвышенность: +20% к дальности стрельбы и +18% к урону сверху вниз"
+                      style={{ color: hud.playerColor }}
+                      className="font-semibold cursor-help"
+                    >
                       Высота (+20%)
                     </span>
                   )}
-                  {hud.selectedSummary.passengersCap !== undefined && (
+                  {hud.selectedSummary.radarBoosted && (
+                    <span
+                      data-testid="inspector-radar-boost"
+                      className="font-semibold"
+                      style={{ color: palette.isDark ? '#22D3EE' : '#0891B2' }}
+                    >
+                      РЛС (+22%)
+                    </span>
+                  )}
+                  {hud.selectedSummary.ewJammed && (
+                    <span
+                      data-testid="inspector-ew-jammed"
+                      className="font-semibold"
+                      style={{ color: palette.isDark ? '#C084FC' : '#7E22CE' }}
+                    >
+                      Помехи РЭБ
+                    </span>
+                  )}
+                  {hud.selectedSummary.cargoLabel ? (
+                    <span data-testid="inspector-cargo-label">
+                      Десант: <strong className="font-mono-tabular">{hud.selectedSummary.cargoLabel}</strong>
+                    </span>
+                  ) : hud.selectedSummary.passengersCap !== undefined ? (
                     <span>
                       Десант:{' '}
                       <strong className="font-mono-tabular">
                         {hud.selectedSummary.passengersCount}/{hud.selectedSummary.passengersCap}
                       </strong>
                     </span>
-                  )}
+                  ) : null}
                   {hud.selectedSummary.garrisonCap !== undefined &&
                     hud.selectedSummary.garrisonCap > 0 && (
                       <span>
@@ -3441,6 +3850,64 @@ export function GameHud({
                 </div>
               )}
 
+              {/* Multi-Weapon Readouts with Live Cooldowns */}
+              {hud.selectedSummary.weapons && hud.selectedSummary.weapons.length > 0 && (
+                <div
+                  data-testid="inspector-weapons"
+                  className="grid grid-cols-1 sm:grid-cols-2 gap-1 pt-1 border-t"
+                  style={{ borderColor: palette.panelBorder }}
+                >
+                  {hud.selectedSummary.weapons.map((w) => {
+                    const ready = w.cooldownLeft <= 0.05;
+                    const ratio =
+                      w.reloadTime > 0
+                        ? Math.max(0, Math.min(1, 1 - w.cooldownLeft / w.reloadTime))
+                        : 1;
+                    return (
+                      <div
+                        key={w.id}
+                        style={{
+                          backgroundColor: palette.panelSubBg,
+                          borderColor: palette.panelBorder,
+                        }}
+                        className="rounded-md border px-2 py-1 flex flex-col gap-0.5"
+                      >
+                        <div className="flex items-center justify-between gap-1 text-[10px] font-bold leading-tight">
+                          <span className="truncate">{w.name}</span>
+                          <span
+                            className="font-mono-tabular shrink-0"
+                            style={{ color: ready ? '#10B981' : '#F59E0B' }}
+                          >
+                            {ready ? 'Готов' : `${w.cooldownLeft.toFixed(1)}с`}
+                          </span>
+                        </div>
+                        <div
+                          className="flex items-center justify-between text-[9.5px] font-mono-tabular"
+                          style={{ color: palette.textMuted }}
+                        >
+                          <span>
+                            {w.damage} ур. · {w.damageTypeLabel}
+                          </span>
+                          <span>{w.range}px</span>
+                        </div>
+                        <div
+                          className="h-1 w-full rounded-sm overflow-hidden"
+                          style={{ backgroundColor: palette.panelBg }}
+                        >
+                          <div
+                            className="h-full rounded-sm transition-all duration-150"
+                            style={{
+                              width: `${Math.round(ratio * 100)}%`,
+                              backgroundColor: ready ? '#10B981' : '#F59E0B',
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
               {hud.selectedSummary.strengths && (
                 <div className="text-[10px] leading-tight truncate" style={{ color: palette.textMuted }}>
                   <span className="text-[#10B981] font-semibold">+</span>{' '}
@@ -3449,6 +3916,95 @@ export function GameHud({
                   {hud.selectedSummary.weaknesses}
                 </div>
               )}
+
+              {/* Active Unit Abilities: Signaler Proxy [K] & Howitzer Deploy/Pack [K] */}
+              {!isObserverMode &&
+                (hud.selectedSummary.kind === 'unit' || hud.selectedSummary.kind === 'group') &&
+                (hud.selectedSummary.faction === 'player' || hud.selectedSummary.kind === 'group') && (
+                  <>
+                    {hud.selectedSummary.isSignaler && (
+                      <button
+                        type="button"
+                        data-testid="inspector-proxy-btn"
+                        onClick={(e) => {
+                          e.currentTarget.blur();
+                          onTriggerAbility?.();
+                        }}
+                        style={
+                          hud.abilityAimMode === 'proxy'
+                            ? {
+                                backgroundColor: '#0891B2',
+                                borderColor: '#22D3EE',
+                                color: '#FFFFFF',
+                              }
+                            : (hud.selectedSummary.proxyCooldown ?? 0) > 0
+                              ? {
+                                  backgroundColor: palette.panelSubBg,
+                                  borderColor: palette.panelBorder,
+                                  color: palette.textMuted,
+                                }
+                              : {
+                                  backgroundColor: '#0E7490',
+                                  borderColor: '#06B6D4',
+                                  color: '#FFFFFF',
+                                }
+                        }
+                        className="inline-flex items-center justify-between gap-2 py-1 px-2.5 rounded-md border text-[10.5px] font-semibold hover:brightness-110 active:scale-[0.98] transition-all cursor-pointer"
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          <Radar className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {hud.abilityAimMode === 'proxy'
+                              ? 'Клик по карте для Прокси...'
+                              : (hud.selectedSummary.proxyCooldown ?? 0) > 0
+                                ? `Прокси на КД (${hud.selectedSummary.proxyCooldown}с)`
+                                : 'Развернуть Прокси-зону'}
+                          </span>
+                        </span>
+                        {renderKeyCap('K', hud.abilityAimMode === 'proxy' || (hud.selectedSummary.proxyCooldown ?? 0) <= 0 ? 'onDark' : 'surface', true)}
+                      </button>
+                    )}
+
+                    {hud.selectedSummary.requiresDeploy && (
+                      <button
+                        type="button"
+                        data-testid="inspector-deploy-btn"
+                        onClick={(e) => {
+                          e.currentTarget.blur();
+                          onTriggerAbility?.();
+                        }}
+                        style={
+                          hud.selectedSummary.deployState === 'deployed'
+                            ? {
+                                backgroundColor: '#D97706',
+                                borderColor: '#FBBF24',
+                                color: '#FFFFFF',
+                              }
+                            : {
+                                backgroundColor: '#14161A',
+                                borderColor: '#F59E0B',
+                                color: '#FDE68A',
+                              }
+                        }
+                        className="inline-flex items-center justify-between gap-2 py-1 px-2.5 rounded-md border text-[10.5px] font-semibold hover:brightness-110 active:scale-[0.98] transition-all cursor-pointer"
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          <Anchor className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {hud.selectedSummary.deployState === 'deployed'
+                              ? 'Развёрнута · Свернуть на марш'
+                              : hud.selectedSummary.deployState === 'deploying'
+                                ? `Раскладывание (${Math.round((hud.selectedSummary.deployProgress ?? 0) * 100)}%)`
+                                : hud.selectedSummary.deployState === 'packing'
+                                  ? 'Сворачивание опор...'
+                                  : 'Походный строй · Развернуть опоры'}
+                          </span>
+                        </span>
+                        {renderKeyCap('K', 'onDark', true)}
+                      </button>
+                    )}
+                  </>
+                )}
 
               {hud.selectedSummary.canUnload && (
                 <button
@@ -3464,6 +4020,249 @@ export function GameHud({
                   {renderKeyCap('U', 'onDark')}
                 </button>
               )}
+
+              {/* Building Silo Launch Controls [K] (Missile Silo & Nuke Silo) */}
+              {!isObserverMode &&
+                hud.selectedSummary.kind === 'building' &&
+                hud.selectedSummary.faction === 'player' &&
+                !hud.selectedSummary.underConstruction &&
+                (hud.selectedSummary.buildingType === 'missile_silo' ||
+                  hud.selectedSummary.buildingType === 'nuke_silo') && (() => {
+                  const isNuke = hud.selectedSummary.buildingType === 'nuke_silo';
+                  const cd = hud.selectedSummary.siloCooldown ?? 0;
+                  const cost = hud.selectedSummary.launchCost ?? (isNuke ? 120 : 40);
+                  const aimingThis =
+                    hud.abilityAimMode === (isNuke ? 'silo_nuke' : 'silo_missile');
+                  const hasGold = hud.gold >= cost;
+                  const ready = cd <= 0 && hasGold && (!isNuke || Boolean(hud.selectedSummary.canFireSiloNow));
+                  return (
+                    <div className="flex flex-col gap-1">
+                      <button
+                        type="button"
+                        data-testid="inspector-silo-launch-btn"
+                        onClick={(e) => {
+                          e.currentTarget.blur();
+                          onTriggerAbility?.();
+                        }}
+                        style={
+                          aimingThis
+                            ? {
+                                backgroundColor: isNuke ? '#DC2626' : '#EA580C',
+                                borderColor: '#FACC15',
+                                color: '#FFFFFF',
+                              }
+                            : ready
+                              ? {
+                                  backgroundColor: isNuke ? '#B91C1C' : '#C2410C',
+                                  borderColor: isNuke ? '#F87171' : '#FB923C',
+                                  color: '#FFFFFF',
+                                }
+                              : {
+                                  backgroundColor: palette.panelSubBg,
+                                  borderColor: palette.panelBorder,
+                                  color: palette.textMuted,
+                                }
+                        }
+                        className="inline-flex items-center justify-between gap-2 py-1 px-2.5 rounded-md border text-[10.5px] font-semibold hover:brightness-110 active:scale-[0.98] transition-all cursor-pointer"
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          <Rocket className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {aimingThis
+                              ? 'Укажите цель на карте...'
+                              : cd > 0
+                                ? `Перезарядка шахты (${Math.ceil(cd)}с)`
+                                : !hasGold
+                                  ? `Нужно ${cost} з для пуска`
+                                  : isNuke
+                                    ? `ПУСК ТЯО (${cost} з)`
+                                    : `Запуск ПКР (${cost} з)`}
+                          </span>
+                        </span>
+                        {renderKeyCap('K', aimingThis || ready ? 'onDark' : 'surface', true)}
+                      </button>
+                      {isNuke && cd <= 0 && hasGold && !hud.selectedSummary.canFireSiloNow && (
+                        <div className="text-[10px] font-semibold text-[#F59E0B]">
+                          Для пуска ТЯО нужна активная Прокси-зона (Связник [K] или Орбитальный скан)
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
+              {/* HQ Roof Specialization Tree & Active Ability [K] */}
+              {!isObserverMode &&
+                hud.selectedSummary.kind === 'hq' &&
+                hud.selectedHqFaction === 'player' &&
+                !hud.playerHqDestroyed && (() => {
+                  const econLvl = hud.selectedSummary.econLevel ?? hud.econLevel;
+                  const branchId = hud.selectedSummary.hqBranch ?? null;
+                  const finalId = hud.selectedSummary.hqFinal ?? null;
+                  const branchSpec = branchId ? HQ_BRANCH_SPECS[branchId] : null;
+                  const finalSpec = finalId ? HQ_FINAL_SPECS[finalId] : null;
+                  const cd = hud.selectedSummary.hqSpecialCooldown ?? 0;
+
+                  return (
+                    <div
+                      data-testid="hq-specialization-panel"
+                      className="pt-1.5 border-t flex flex-col gap-1.5"
+                      style={{ borderColor: palette.panelBorder }}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[10px]">
+                        <span className="inline-flex items-center gap-1 font-bold">
+                          <Compass className="w-3 h-3 text-[#C9963B]" />
+                          <span>Крыша штаба</span>
+                        </span>
+                        <span className="font-mono-tabular" style={{ color: palette.textMuted }}>
+                          {finalSpec
+                            ? finalSpec.name
+                            : branchSpec
+                              ? `${branchSpec.name} · Финал с 5 ур.`
+                              : econLvl >= 2
+                                ? 'Выберите ветку (1 раз)'
+                                : 'Ветка откроется на 3 ур.'}
+                        </span>
+                      </div>
+
+                      {!branchId && econLvl >= 2 && (
+                        <div className="grid grid-cols-3 gap-1">
+                          {HQ_BRANCH_LIST.map((b) => (
+                            <button
+                              key={b.id}
+                              type="button"
+                              data-testid={`hq-branch-${b.id}`}
+                              onClick={(e) => {
+                                e.currentTarget.blur();
+                                onSelectHqBranch?.(b.id);
+                              }}
+                              title={`${b.name}: ${b.detail}`}
+                              style={{
+                                backgroundColor: palette.panelSubBg,
+                                borderColor: `${b.accent}70`,
+                                color: palette.textPrimary,
+                              }}
+                              className="p-1.5 rounded-md border text-left hover:brightness-110 active:scale-[0.97] transition-all cursor-pointer flex flex-col gap-0.5"
+                            >
+                              <span
+                                className="text-[10px] font-bold leading-tight truncate"
+                                style={{ color: b.accent }}
+                              >
+                                {b.shortName}
+                              </span>
+                              <span
+                                className="text-[8.5px] leading-tight line-clamp-2"
+                                style={{ color: palette.textMuted }}
+                              >
+                                {b.summary}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {branchId && !finalId && econLvl >= 4 && branchSpec && (
+                        <div className="grid grid-cols-2 gap-1">
+                          {branchSpec.finals.map((fid) => {
+                            const fSpec = HQ_FINAL_SPECS[fid];
+                            return (
+                              <button
+                                key={fid}
+                                type="button"
+                                data-testid={`hq-final-${fid}`}
+                                onClick={(e) => {
+                                  e.currentTarget.blur();
+                                  onSelectHqFinal?.(fid);
+                                }}
+                                title={`${fSpec.name}: ${fSpec.detail}`}
+                                style={{
+                                  backgroundColor: palette.panelSubBg,
+                                  borderColor: `${fSpec.accent}75`,
+                                  color: palette.textPrimary,
+                                }}
+                                className="p-1.5 rounded-md border text-left hover:brightness-110 active:scale-[0.97] transition-all cursor-pointer flex flex-col gap-0.5"
+                              >
+                                <span
+                                  className="text-[10px] font-bold leading-tight truncate"
+                                  style={{ color: fSpec.accent }}
+                                >
+                                  {fSpec.name}
+                                </span>
+                                <span
+                                  className="text-[8.5px] leading-tight line-clamp-2"
+                                  style={{ color: palette.textMuted }}
+                                >
+                                  {fSpec.summary}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {finalSpec && (
+                        <div className="flex flex-col gap-1">
+                          <div
+                            className="px-2 py-1 rounded-md border text-[10px] leading-snug"
+                            style={{
+                              backgroundColor: palette.panelSubBg,
+                              borderColor: `${finalSpec.accent}66`,
+                            }}
+                          >
+                            <span className="font-bold" style={{ color: finalSpec.accent }}>
+                              {finalSpec.name}:{' '}
+                            </span>
+                            <span style={{ color: palette.textMuted }}>{finalSpec.summary}</span>
+                          </div>
+                          {finalSpec.activeAbilityName && (
+                            <button
+                              type="button"
+                              data-testid="hq-active-ability-btn"
+                              onClick={(e) => {
+                                e.currentTarget.blur();
+                                onTriggerAbility?.();
+                              }}
+                              title={finalSpec.activeAbilityHint}
+                              style={
+                                hud.abilityAimMode === 'tactical_missile' ||
+                                hud.abilityAimMode === 'orbital'
+                                  ? {
+                                      backgroundColor: finalSpec.accent,
+                                      borderColor: '#FFFFFF',
+                                      color: '#FFFFFF',
+                                    }
+                                  : cd > 0
+                                    ? {
+                                        backgroundColor: palette.panelSubBg,
+                                        borderColor: palette.panelBorder,
+                                        color: palette.textMuted,
+                                      }
+                                    : {
+                                        backgroundColor: finalSpec.accent,
+                                        borderColor: finalSpec.accent,
+                                        color: '#FFFFFF',
+                                      }
+                              }
+                              className="inline-flex items-center justify-between gap-2 py-1 px-2.5 rounded-md border text-[10.5px] font-semibold hover:brightness-110 active:scale-[0.98] transition-all cursor-pointer"
+                            >
+                              <span className="inline-flex items-center gap-1.5">
+                                <Zap className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  {hud.abilityAimMode === 'tactical_missile' ||
+                                  hud.abilityAimMode === 'orbital'
+                                    ? 'Укажите цель на карте...'
+                                    : cd > 0
+                                      ? `${finalSpec.activeAbilityName} (${cd}с)`
+                                      : finalSpec.activeAbilityName}
+                                </span>
+                              </span>
+                              {renderKeyCap('K', cd <= 0 ? 'onDark' : 'surface', true)}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
               {!isObserverMode &&
                 hud.selectedSummary.kind === 'hq' &&

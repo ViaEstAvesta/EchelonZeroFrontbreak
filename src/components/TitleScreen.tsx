@@ -64,8 +64,13 @@ import {
   EconomySpeedMultiplier,
   IslandShape,
   MapSizeLevel,
+  MapObstacleSettings,
   ObserverBattleFormat,
+  ObstacleCategoryId,
+  ObstacleCountLevel,
+  ObstacleSizeLevel,
   PlayerConfig,
+  RockFormationStyle,
   StartingUnitsMap,
   TeamId,
   TerrainTemplate,
@@ -99,6 +104,8 @@ interface TitleScreenProps {
   terrainTemplate: TerrainTemplate;
   resolvedTerrain: Exclude<TerrainTemplate, 'random'>;
   coverDensity: CoverDensity;
+  obstacleSettings: MapObstacleSettings;
+  useCustomObstacles: boolean;
   difficulty: Difficulty;
   battleMode: BattleMode;
   observerFormat: ObserverBattleFormat;
@@ -125,6 +132,9 @@ interface TitleScreenProps {
   onChangeSeed: (seed: number) => void;
   onChangeTerrainTemplate: (tpl: TerrainTemplate) => void;
   onChangeCoverDensity: (density: CoverDensity) => void;
+  onChangeObstacleCount: (category: ObstacleCategoryId, count: ObstacleCountLevel) => void;
+  onChangeObstacleSize: (category: ObstacleCategoryId, size: ObstacleSizeLevel) => void;
+  onChangeRockStyle: (style: RockFormationStyle) => void;
   onChangePlayerColor: (hex: string) => void;
   onChangePlayerConfig: (patch: Partial<PlayerConfig>) => void;
   onToggleCustomBots: (enabled: boolean) => void;
@@ -687,6 +697,8 @@ export function TitleScreen({
   terrainTemplate,
   resolvedTerrain,
   coverDensity,
+  obstacleSettings,
+  useCustomObstacles,
   difficulty,
   battleMode,
   observerFormat,
@@ -713,6 +725,9 @@ export function TitleScreen({
   onChangeSeed,
   onChangeTerrainTemplate,
   onChangeCoverDensity,
+  onChangeObstacleCount,
+  onChangeObstacleSize,
+  onChangeRockStyle,
   onChangePlayerColor,
   onChangePlayerConfig,
   onToggleCustomBots: _onToggleCustomBots,
@@ -1967,13 +1982,24 @@ export function TitleScreen({
                         {/* Cover Density (Sleek Compact Bar) & Full-Width AI Difficulty with Tier Vibe */}
                         <div className="flex flex-col gap-2.5">
                           <div className="flex items-center justify-between gap-2.5">
-                            <span className="inline-flex items-center gap-1.5 text-xs font-semibold shrink-0" style={{ color: palette.textMuted }}>
-                              <Trees className="w-3.5 h-3.5" style={{ color: '#059669' }} />
-                              <span>Укрытия</span>
-                            </span>
-                            <div className="grid grid-cols-3 gap-1.5 w-full max-w-[280px]">
+                            <div className="flex items-center gap-1.5 min-w-0 shrink-0">
+                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold shrink-0" style={{ color: palette.textMuted }}>
+                                <Trees className="w-3.5 h-3.5" style={{ color: '#059669' }} />
+                                <span>Укрытия</span>
+                              </span>
+                              {useCustomObstacles && (
+                                <span
+                                  data-testid="skirmish-cover-individual"
+                                  className="text-[11px] font-bold tracking-wide animate-text-swap whitespace-nowrap"
+                                  style={{ color: '#C9963B' }}
+                                >
+                                  · Индивидуально
+                                </span>
+                              )}
+                            </div>
+                            <div className="grid grid-cols-3 gap-1.5 w-full max-w-[260px]">
                               {COVER_DENSITY_OPTIONS.map((opt) => {
-                                const active = coverDensity === opt.id;
+                                const active = !useCustomObstacles && coverDensity === opt.id;
                                 return (
                                   <LuxuryOptionButton
                                     key={opt.id}
@@ -3072,6 +3098,9 @@ export function TitleScreen({
                   difficulty={difficulty}
                   economySpeed={economySpeed}
                   fogOfWar={fogOfWar}
+                  resolvedTerrain={resolvedTerrain}
+                  obstacleSettings={obstacleSettings}
+                  useCustomObstacles={useCustomObstacles}
                   botCount={botCount}
                   playerConfig={playerConfig}
                   botConfigs={botConfigs}
@@ -3089,6 +3118,9 @@ export function TitleScreen({
                   onChangeEconomySpeed={onChangeEconomySpeed}
                   onSetEconomySpeedForTeam={onSetEconomySpeedForTeam}
                   onChangeFogOfWar={onChangeFogOfWar}
+                  onChangeObstacleCount={onChangeObstacleCount}
+                  onChangeObstacleSize={onChangeObstacleSize}
+                  onChangeRockStyle={onChangeRockStyle}
                   onSetStartEconLevelForAll={onSetStartEconLevelForAll}
                   onSetStartEconLevelForTeam={onSetStartEconLevelForTeam}
                   onSetStartingUnitsForAll={onSetStartingUnitsForAll}

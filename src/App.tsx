@@ -19,11 +19,17 @@ import {
   EconLevel,
   EconomySpeedMultiplier,
   FormationType,
+  HqBranchId,
+  HqFinalId,
   HqRallyMode,
   HudSnapshot,
   MapSizeLevel,
   ObserverBattleFormat,
+  ObstacleCategoryId,
+  ObstacleCountLevel,
+  ObstacleSizeLevel,
   PlayerConfig,
+  RockFormationStyle,
   StartingUnitsMap,
   TacticalPingKind,
   TeamId,
@@ -335,6 +341,11 @@ export default function App() {
           setInspectingGameOver(false);
           return;
         }
+        if (eng.abilityAimMode) {
+          e.preventDefault();
+          eng.cancelAbilityAimMode();
+          return;
+        }
         if (eng.pingMode) {
           e.preventDefault();
           eng.cancelPingMode();
@@ -437,6 +448,9 @@ export default function App() {
         }
       } else if (e.code === 'KeyU') {
         eng.unloadSelected();
+      } else if (noCmdMod && e.code === 'KeyK') {
+        e.preventDefault();
+        eng.triggerSelectedAbility();
       } else if (
         noCmdMod &&
         !e.shiftKey &&
@@ -883,6 +897,8 @@ export default function App() {
           terrainTemplate={hud.terrainTemplate}
           resolvedTerrain={hud.resolvedTerrain}
           coverDensity={hud.coverDensity}
+          obstacleSettings={hud.obstacleSettings}
+          useCustomObstacles={hud.useCustomObstacles}
           difficulty={hud.difficulty}
           battleMode={hud.battleMode}
           observerFormat={hud.observerFormat}
@@ -909,6 +925,13 @@ export default function App() {
           onChangeSeed={(nextSeed: number) => engine.setMapSeed(nextSeed)}
           onChangeTerrainTemplate={(tpl: TerrainTemplate) => engine.setTerrainTemplate(tpl)}
           onChangeCoverDensity={(density: CoverDensity) => engine.setCoverDensity(density)}
+          onChangeObstacleCount={(cat: ObstacleCategoryId, cnt: ObstacleCountLevel) =>
+            engine.setObstacleCategoryCount(cat, cnt)
+          }
+          onChangeObstacleSize={(cat: ObstacleCategoryId, size: ObstacleSizeLevel) =>
+            engine.setObstacleCategorySize(cat, size)
+          }
+          onChangeRockStyle={(style: RockFormationStyle) => engine.setRockFormationStyle(style)}
           onChangePlayerColor={(hex) => engine.setPlayerColor(hex)}
           onChangePlayerConfig={(patch: Partial<PlayerConfig>) => engine.setPlayerConfig(patch)}
           onToggleCustomBots={(enabled) => engine.setUseCustomBots(enabled)}
@@ -1011,6 +1034,10 @@ export default function App() {
           onSetHqRallyMode={(mode: HqRallyMode) => engine.setHqRallyMode(mode)}
           onClearHqRallyPoints={(mode?: HqRallyMode) => engine.clearHqRallyPoints(mode)}
           onUnload={() => engine.unloadSelected()}
+          onSelectHqBranch={(branch: HqBranchId) => engine.selectPlayerHqBranch(branch)}
+          onSelectHqFinal={(finalId: HqFinalId) => engine.selectPlayerHqFinal(finalId)}
+          onTriggerAbility={() => engine.triggerSelectedAbility()}
+          onCancelAbilityAim={() => engine.cancelAbilityAimMode()}
           onExitToMenu={() => triggerSceneTransition('menu')}
           chatHistoryOpen={chatHistoryOpen}
           onToggleChatHistory={() => setChatHistoryOpen((v) => !v)}

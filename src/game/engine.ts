@@ -6,27 +6,60 @@ import {
   updateBotCommanders,
 } from './ai';
 import {
+  canUnitBoardTransport,
+  collectEwJamFields,
+  computeAircraftFlightGoal,
+  evaluateAircraftFlareDefense,
+  EwJamField,
+  getAircraftReloadPenaltySummary,
+  getEwCombatPenalty,
+  isPositionEwJammed,
+  scoreAirTargetForSpec,
+} from './aircraftSystems';
+import {
   TACTICAL_PING_COLORS,
   TACTICAL_PING_LABELS,
   TACTICAL_PING_TTL_SEC,
   classifyContextPingAt,
   coordinateAlliedBotsOnPing,
 } from './teamComms';
+import {
+  computeShotBallistics,
+  findDirectHitOnSegment,
+  findSegmentBoulderHit,
+  isHomingProjectileKind,
+} from './ballistics';
 import { soundEngine } from './audio';
+import {
+  canBuildUnderFactionLimit,
+  canSiloFireAt,
+  computeFactionExtractorIncome,
+  getFactionBuildingCounts,
+  isPointBoostedByFriendlyRadar,
+  resolveExtractorExplosion,
+  resolveNuclearBlast,
+  stepPendingNukeLaunches,
+  stepProStations,
+} from './buildingSystems';
 import {
   ARMOR_CLASS_LABELS,
   BUILDING_LIST,
   BUILDING_SPECS,
+  cloneObstacleSettings,
+  createDefaultObstacleSettings,
   DAMAGE_TYPE_LABELS,
   DEFAULT_STARTING_UNITS,
   ECONOMY_SPEED_OPTIONS,
   ECONOMY_TIERS,
   FACTION_COLORS,
   FORMATION_LABELS,
+  getDefaultRockStyleForTerrain,
   getHqTurretStats,
   getMaxBotsForMapSize,
+  getUniformCoverDensity,
   GOLD_CAP,
   HQ_DESIGN_LABELS,
+  SKY_ALTITUDE_LABELS,
   UNIT_LIST,
   UNIT_SPECS,
 } from './catalog';
@@ -36,15 +69,27 @@ import {
   calculateDamage,
   canPlaceBuilding,
   canTargetDomain,
+  canUnitTargetSpec,
   computeFormationPositions,
   destroyFactionOnHqFall,
   getAliveTeams,
   getBuildingCoverForUnit,
   getCurrentFormationBaseAngle,
+  getUnitWeapons,
   hasAtLeastTwoTeams,
+  isDirectFireBlocked,
   isLineBlockedByObstacle,
   upgradeEconomy,
 } from './combat';
+import {
+  applyHqFinalSelection,
+  canSelectHqBranch,
+  canSelectHqFinal,
+  getHqCombatProfile,
+  HQ_BRANCH_SPECS,
+  HQ_FINAL_SPECS,
+  repairNearbyBuildingsFromCitadel,
+} from './hqTree';
 import {
   distance,
   extendHqPositionsOnMap,
@@ -53,6 +98,27 @@ import {
   reshuffleBotPositionsOnMap,
 } from './mapGen';
 import { getNavDomainForSpec, GroundNavigationGrid } from './pathfinding';
+import {
+  collectStealthRevealSources,
+  createOrbitalProxyZone,
+  createUnitProxyZone,
+  findProxyTargetForArtillery,
+  isPointInsideFriendlyProxyZone,
+  isUnitStealthedFromFaction,
+  StealthRevealSource,
+  updateProxyZones,
+} from './proxy';
+import {
+  buildWeaponHudReadouts,
+  computeBuildingConstructionSpeedMult,
+  computeReloadAuraMap,
+  decayUnitTimers,
+  getUnitMaxEffectiveRange,
+  pickReadyWeaponForTarget,
+  resolveWeaponRange,
+  syncUnitWeaponTimers,
+  tickSupportAuras,
+} from './stage1Runtime';
 import {
   advancePatrolWaypoint,
   COMBAT_STANCE_LABELS,
@@ -83,6 +149,28 @@ import {
   setOrAppendHqRallyPoint,
 } from './tacticalCommands';
 import {
+  burnTreesInRadius,
+  canDamageBurnTrees,
+  evaluateUnitTerrainState,
+  LARGE_CRATER_MIN_RADIUS,
+  pushWaterRipple,
+  stepWaterRipples,
+} from './terrainSystems';
+import { getEffectiveHqTerritoryRadius } from './territory';
+import {
+  computeProjectileArcElevation,
+  createVehicleWreck,
+  pushHeatFlares,
+  pushTreadTrack,
+  shouldTriggerArmorRicochet,
+  stepHeatFlares,
+  stepNukeFlashes,
+  stepScorchMarks,
+  stepTreadTracks,
+  stepVehicleWrecks,
+} from './vfxSystems';
+import {
+  AbilityAimMode,
   AutoUpgradeFeedback,
   BatchShortageMode,
   BattleMode,
@@ -106,9 +194,12 @@ import {
   GameSettings,
   GameStats,
   Headquarter,
+  HeatFlare,
   HotkeyHintsFeedback,
+  HqBranchId,
   HqDesignVariant,
   HqFeedback,
+  HqFinalId,
   HqHudInfo,
   HqRallyMode,
   HqRallyPoints,
@@ -116,17 +207,27 @@ import {
   HudNoticeTone,
   HudSnapshot,
   MapData,
+  MapObstacleSettings,
   MapSizeLevel,
+  NukeFlashEvent,
   ObserverBattleFormat,
+  ObstacleCategoryId,
+  ObstacleCountLevel,
+  ObstacleSizeLevel,
   Particle,
   PatrolFeedback,
+  PendingNukeLaunch,
   PingFeedback,
   PlayerConfig,
   ProductionQueueBatch,
   Projectile,
+  ProjectileKind,
+  ProxyZone,
   QueuedOrder,
+  RockFormationStyle,
   ScorchMark,
   SelectedUnitGroup,
+  SkyAltitude,
   SquadFeedback,
   SquadFeedbackKind,
   StartingUnitsMap,
@@ -134,11 +235,16 @@ import {
   TacticalPingKind,
   TeamId,
   TerrainTemplate,
+  TreadTrack,
   UiTheme,
   Unit,
   UnitCategory,
   UnitId,
+  UnitSpec,
   Vec2,
+  VehicleWreck,
+  WaterRipple,
+  WeaponSpec,
 } from './types';
 
 const PARTICLE_POOL_SIZE = 420;
@@ -279,6 +385,8 @@ export class GameEngine {
   public mapSize: MapSizeLevel = 3;
   public terrainTemplate: TerrainTemplate = 'random';
   public coverDensity: CoverDensity = 'medium';
+  public obstacleSettings: MapObstacleSettings = createDefaultObstacleSettings('medium', 'random');
+  public useCustomObstacles = false;
   public playerColor = FACTION_COLORS[0].hex;
   public playerConfig: PlayerConfig = createDefaultPlayerConfig();
   public botConfigs: BotConfig[] = DEFAULT_BOT_CONFIGS.map((b) => ({
@@ -295,9 +403,20 @@ export class GameEngine {
   public units: Unit[] = [];
   public buildings: Building[] = [];
   public projectiles: Projectile[] = [];
+  public proxyZones: ProxyZone[] = [];
   public particles: Particle[] = [];
   public scorchMarks: ScorchMark[] = [];
+  public vehicleWrecks: VehicleWreck[] = [];
+  public treadTracks: TreadTrack[] = [];
+  public heatFlares: HeatFlare[] = [];
+  public waterRipples: WaterRipple[] = [];
+  public pendingNukes: PendingNukeLaunch[] = [];
+  public nukeFlashes: NukeFlashEvent[] = [];
+  public ewJamFields: EwJamField[] = [];
   private particleCursor = 0;
+  private proxySeq = 1;
+  private nukeSeq = 1;
+  private activeRevealSources: StealthRevealSource[] = [];
 
   public selectedUnitIds = new Set<string>();
   public selectedBuildingId: string | null = null;
@@ -316,6 +435,7 @@ export class GameEngine {
   public patrolMode = false;
   public patrolDraftPoints: Vec2[] = [];
   public pingMode: TacticalPingKind | null = null;
+  public abilityAimMode: AbilityAimMode | null = null;
   public activePing: TacticalPing | null = null;
   public dockTab: DockTab = 'infantry';
   public dockPage = 0;
@@ -472,7 +592,18 @@ export class GameEngine {
       maxLife: 1,
       kind: 'spark',
     }));
-    this.map = generateIslandMap(undefined, this.mapSize, this.botCount);
+    this.map = generateIslandMap(
+      undefined,
+      this.mapSize,
+      this.botCount,
+      undefined,
+      this.terrainTemplate,
+      this.coverDensity,
+      this.obstacleSettings
+    );
+    if (!this.obstacleSettings.rockStyleCustom) {
+      this.obstacleSettings.rockStyle = getDefaultRockStyleForTerrain(this.map.resolvedTerrain);
+    }
     this.resetWorldState(false, true);
   }
 
@@ -597,6 +728,22 @@ export class GameEngine {
     return this.getFactionTeam(a) !== this.getFactionTeam(b);
   }
 
+  public isUnitStealthedFromFaction(unit: Unit, viewerFaction: FactionId): boolean {
+    return isUnitStealthedFromFaction(
+      unit,
+      viewerFaction,
+      (a, b) => !this.isHostile(a, b),
+      this.activeRevealSources
+    );
+  }
+
+  public isUnitStealthedFromViewer(unit: Unit): boolean {
+    if (this.isSpectatingMatch() || this.isBackgroundDemo || this.battleMode === 'observer') {
+      return false;
+    }
+    return this.isUnitStealthedFromFaction(unit, 'player');
+  }
+
   public isSpectatingMatch(): boolean {
     return this.battleMode === 'observer' || this.spectatingAfterDefeat;
   }
@@ -630,8 +777,12 @@ export class GameEngine {
       this.getEffectiveMapBotParam(),
       undefined,
       this.terrainTemplate,
-      this.coverDensity
+      this.coverDensity,
+      this.obstacleSettings
     );
+    if (!this.obstacleSettings.rockStyleCustom) {
+      this.obstacleSettings.rockStyle = getDefaultRockStyleForTerrain(this.map.resolvedTerrain);
+    }
     this.resetWorldState(false);
     if (this.phase === 'title' && !this.isBackgroundDemo) {
       this.shakeTrauma = 0.36;
@@ -662,8 +813,12 @@ export class GameEngine {
         this.getEffectiveMapBotParam(),
         undefined,
         this.terrainTemplate,
-        this.coverDensity
+        this.coverDensity,
+        this.obstacleSettings
       );
+      if (!this.obstacleSettings.rockStyleCustom) {
+        this.obstacleSettings.rockStyle = getDefaultRockStyleForTerrain(this.map.resolvedTerrain);
+      }
       this.resetWorldState(false);
       if (!this.isBackgroundDemo) {
         this.shakeTrauma = 0.32;
@@ -672,9 +827,17 @@ export class GameEngine {
     this.emitHud();
   }
 
-  public setCoverDensity(density: CoverDensity) {
-    if (this.coverDensity === density) return;
-    this.coverDensity = density;
+  private syncObstacleCustomMode() {
+    const uniform = getUniformCoverDensity(this.obstacleSettings);
+    if (uniform !== null) {
+      this.coverDensity = uniform;
+      this.useCustomObstacles = false;
+    } else {
+      this.useCustomObstacles = true;
+    }
+  }
+
+  private rebuildMapWithCurrentObstacles() {
     if (this.phase === 'title') {
       this.displayHqPositions = {};
       this.hqEntryTimers = {};
@@ -686,11 +849,57 @@ export class GameEngine {
         this.getEffectiveMapBotParam(),
         undefined,
         this.terrainTemplate,
-        this.coverDensity
+        this.coverDensity,
+        this.obstacleSettings
       );
+      if (!this.obstacleSettings.rockStyleCustom) {
+        this.obstacleSettings.rockStyle = getDefaultRockStyleForTerrain(this.map.resolvedTerrain);
+      }
       this.resetWorldState(false);
     }
     this.emitHud();
+  }
+
+  public setCoverDensity(density: CoverDensity) {
+    if (this.coverDensity === density && !this.useCustomObstacles) return;
+    this.coverDensity = density;
+    this.useCustomObstacles = false;
+    this.obstacleSettings = {
+      ...this.obstacleSettings,
+      rocks: { ...this.obstacleSettings.rocks, count: density },
+      forests: { ...this.obstacleSettings.forests, count: density },
+      rubble: { ...this.obstacleSettings.rubble, count: density },
+    };
+    this.rebuildMapWithCurrentObstacles();
+  }
+
+  public setObstacleCategoryCount(category: ObstacleCategoryId, count: ObstacleCountLevel) {
+    if (this.obstacleSettings[category].count === count) return;
+    this.obstacleSettings = {
+      ...this.obstacleSettings,
+      [category]: { ...this.obstacleSettings[category], count },
+    };
+    this.syncObstacleCustomMode();
+    this.rebuildMapWithCurrentObstacles();
+  }
+
+  public setObstacleCategorySize(category: ObstacleCategoryId, size: ObstacleSizeLevel) {
+    if (this.obstacleSettings[category].size === size) return;
+    this.obstacleSettings = {
+      ...this.obstacleSettings,
+      [category]: { ...this.obstacleSettings[category], size },
+    };
+    this.rebuildMapWithCurrentObstacles();
+  }
+
+  public setRockFormationStyle(style: RockFormationStyle) {
+    if (this.obstacleSettings.rockStyle === style && this.obstacleSettings.rockStyleCustom) return;
+    this.obstacleSettings = {
+      ...this.obstacleSettings,
+      rockStyle: style,
+      rockStyleCustom: true,
+    };
+    this.rebuildMapWithCurrentObstacles();
   }
 
   private ensureDistinctBotColors() {
@@ -813,7 +1022,8 @@ export class GameEngine {
           mapBotParam,
           undefined,
           this.terrainTemplate,
-          this.coverDensity
+          this.coverDensity,
+          this.obstacleSettings
         );
         if (this.botLayoutSalt > 0) {
           this.map.hqPositions = reshuffleBotPositionsOnMap(
@@ -885,7 +1095,8 @@ export class GameEngine {
       this.getEffectiveMapBotParam(),
       undefined,
       this.terrainTemplate,
-      this.coverDensity
+      this.coverDensity,
+      this.obstacleSettings
     );
     this.syncBotDifficultyMode();
     this.resetWorldState(false, true);
@@ -1079,7 +1290,19 @@ export class GameEngine {
       };
     }
     this.ensureDistinctBotColors();
+    this.coverDensity = 'medium';
+    this.useCustomObstacles = false;
+    this.obstacleSettings = createDefaultObstacleSettings('medium', this.map.resolvedTerrain);
     if (this.phase === 'title') {
+      this.map = generateIslandMap(
+        this.map.seed,
+        this.mapSize,
+        this.getEffectiveMapBotParam(),
+        undefined,
+        this.terrainTemplate,
+        this.coverDensity,
+        this.obstacleSettings
+      );
       this.resetWorldState(false);
     }
     this.emitHud();
@@ -1330,7 +1553,8 @@ export class GameEngine {
         mapBotParam,
         undefined,
         this.terrainTemplate,
-        this.coverDensity
+        this.coverDensity,
+        this.obstacleSettings
       );
       if (this.botLayoutSalt > 0) {
         this.map.hqPositions = reshuffleBotPositionsOnMap(
@@ -1402,6 +1626,7 @@ export class GameEngine {
     this.patrolMode = false;
     this.patrolDraftPoints = [];
     this.pingMode = null;
+    this.abilityAimMode = null;
     this.activePing = null;
     this.productionQueue = [];
     this.boxSelectStart = null;
@@ -1420,7 +1645,16 @@ export class GameEngine {
     this.units = [];
     this.buildings = [];
     this.projectiles = [];
+    this.proxyZones = [];
+    this.activeRevealSources = [];
     this.scorchMarks = [];
+    this.vehicleWrecks = [];
+    this.treadTracks = [];
+    this.heatFlares = [];
+    this.waterRipples = [];
+    this.pendingNukes = [];
+    this.nukeFlashes = [];
+    this.ewJamFields = [];
     this.selectedUnitIds.clear();
     this.selectedBuildingId = null;
     this.selectedHqFaction = null;
@@ -1432,6 +1666,7 @@ export class GameEngine {
     this.patrolMode = false;
     this.patrolDraftPoints = [];
     this.pingMode = null;
+    this.abilityAimMode = null;
     this.activePing = null;
     this.productionQueue = [];
     this.unitAutoSquad = {};
@@ -1717,6 +1952,13 @@ export class GameEngine {
     this.buildings = [];
     this.projectiles = [];
     this.scorchMarks = [];
+    this.vehicleWrecks = [];
+    this.treadTracks = [];
+    this.heatFlares = [];
+    this.waterRipples = [];
+    this.pendingNukes = [];
+    this.nukeFlashes = [];
+    this.ewJamFields = [];
     this.selectedUnitIds.clear();
     this.selectedBuildingId = null;
     this.selectedHqFaction = null;
@@ -2188,7 +2430,18 @@ export class GameEngine {
     this.camera.y = Math.max(100, Math.min(this.map.height - 100, this.camera.y));
   }
 
-  // === PLAYER ECONOMY & SPAWNING ===
+  // === PLAYER ECONOMY, HQ TREE & ABILITIES ===
+
+  private refreshPlayerIncomePerSec() {
+    const activePlayerHq = this.getHq('player');
+    if (!activePlayerHq || activePlayerHq.destroyed || this.battleMode === 'observer') return;
+    const baseIncome = ECONOMY_TIERS[this.economy.econLevel].income;
+    const bonus = getHqCombatProfile(activePlayerHq).incomeBonusBase;
+    const extractorBonus = computeFactionExtractorIncome(this.buildings, 'player');
+    const playerEconSpeed = this.getParticipantEconomySpeed('player');
+    this.economy.incomePerSec =
+      Math.round((baseIncome + bonus + extractorBonus) * playerEconSpeed * 100) / 100;
+  }
 
   public tryUpgradeEconomy(): boolean {
     const activePlayerHq = this.getHq('player');
@@ -2206,11 +2459,9 @@ export class GameEngine {
       return false;
     }
     const spent = this.economy.gold - res.econ.gold;
-    const playerEconSpeed = this.getParticipantEconomySpeed('player');
-    const scaledIncome =
-      Math.round(ECONOMY_TIERS[res.econ.econLevel].income * playerEconSpeed * 100) / 100;
-    this.economy = { ...res.econ, incomePerSec: scaledIncome };
+    this.economy = res.econ;
     activePlayerHq.econLevel = res.econ.econLevel;
+    this.refreshPlayerIncomePerSec();
     this.stats.goldSpent += spent;
     this.stats.peakEconLevel = Math.max(this.stats.peakEconLevel, res.econ.econLevel) as EconLevel;
     soundEngine.playBuild();
@@ -2229,6 +2480,456 @@ export class GameEngine {
     }
     this.emitHud();
     return true;
+  }
+
+  public selectPlayerHqBranch(branch: HqBranchId): boolean {
+    if (this.phase !== 'playing' || this.isSpectatingMatch()) return false;
+    const hq = this.getHq('player');
+    if (!hq || !canSelectHqBranch(hq, branch)) {
+      this.showNotice('Ветка крыши штаба доступна с 3 уровня (и выбирается один раз)', 'warning');
+      return false;
+    }
+    hq.hqBranch = branch;
+    const spec = HQ_BRANCH_SPECS[branch];
+    soundEngine.playBuild();
+    this.spawnRing(hq.x, hq.y, spec.accent, hq.territoryRadius * 0.28);
+    this.showNotice(`Крыша штаба: выбрана ветка «${spec.name}»`, 'milestone');
+    this.emitHud();
+    return true;
+  }
+
+  public selectPlayerHqFinal(final: HqFinalId): boolean {
+    if (this.phase !== 'playing' || this.isSpectatingMatch()) return false;
+    const hq = this.getHq('player');
+    if (!hq || !canSelectHqFinal(hq, final)) {
+      this.showNotice('Финал крыши штаба открывается на 5 уровне по выбранной ветке', 'warning');
+      return false;
+    }
+    applyHqFinalSelection(hq, final);
+    this.refreshPlayerIncomePerSec();
+    const spec = HQ_FINAL_SPECS[final];
+    soundEngine.playBuild();
+    this.spawnRing(hq.x, hq.y, spec.accent, hq.territoryRadius * 0.36);
+    this.showNotice(`Финал штаба: «${spec.name}» развёрнут!`, 'milestone');
+    this.emitHud();
+    return true;
+  }
+
+  public setAbilityAimMode(mode: AbilityAimMode | null) {
+    if (this.phase !== 'playing' || this.isSpectatingMatch()) return;
+    if (this.abilityAimMode === mode) {
+      this.cancelAbilityAimMode();
+      return;
+    }
+    this.abilityAimMode = mode;
+    if (mode) {
+      this.buildMode = null;
+      this.patrolMode = false;
+      this.patrolDraftPoints = [];
+      this.pingMode = null;
+      soundEngine.playClick(660);
+    }
+    this.emitHud();
+  }
+
+  public cancelAbilityAimMode(silent = false) {
+    if (!this.abilityAimMode) return;
+    this.abilityAimMode = null;
+    if (!silent) soundEngine.playClick(440);
+    this.emitHud();
+  }
+
+  public toggleHowitzerDeployForSelected(): boolean {
+    if (this.phase !== 'playing' || this.isSpectatingMatch()) return false;
+    const howitzers = this.units.filter(
+      (u) =>
+        u.faction === 'player' &&
+        u.hp > 0 &&
+        !u.boardedInId &&
+        this.selectedUnitIds.has(u.id) &&
+        u.specId === 'veh_howitzer'
+    );
+    if (howitzers.length === 0) return false;
+
+    const anyPacked = howitzers.some((h) => (h.deployState ?? 'packed') === 'packed' || h.deployState === 'packing');
+    for (const h of howitzers) {
+      if (anyPacked) {
+        if ((h.deployState ?? 'packed') === 'packed' || h.deployState === 'packing') {
+          h.deployState = 'deploying';
+          h.deployTimer = UNIT_SPECS.veh_howitzer.deployDuration ?? 1.8;
+          h.order = 'idle';
+          h.targetPos = null;
+          h.navPath = undefined;
+        }
+      } else if (h.deployState === 'deployed' || h.deployState === 'deploying') {
+        h.deployState = 'packing';
+        h.deployTimer = 0.9;
+      }
+    }
+    soundEngine.playClick(anyPacked ? 680 : 500);
+    this.showNotice(
+      anyPacked ? 'Гаубицы: раскладывание опор (1.8с)...' : 'Гаубицы: сворачивание на марш...',
+      'info'
+    );
+    this.emitHud();
+    return true;
+  }
+
+  private deployUnitProxy(u: Unit, targetPos: Vec2): boolean {
+    const spec = UNIT_SPECS[u.specId];
+    if (!spec.isSignaler || !spec.proxyRadius || !spec.proxyDuration) return false;
+    if ((u.proxyCooldown ?? 0) > 0) return false;
+
+    const maxCastRange = u.specId === 'veh_command' ? 520 : 380;
+    const dx = targetPos.x - u.x;
+    const dy = targetPos.y - u.y;
+    const d = Math.hypot(dx, dy);
+    const castPt =
+      d > maxCastRange && d > 1
+        ? { x: u.x + (dx / d) * maxCastRange, y: u.y + (dy / d) * maxCastRange }
+        : { x: targetPos.x, y: targetPos.y };
+
+    const zone = createUnitProxyZone(u, castPt, () => this.proxySeq++);
+    if (!zone) return false;
+    u.proxyCooldown = spec.proxyCooldown ?? 24;
+    this.proxyZones.push(zone);
+    this.spawnRing(zone.x, zone.y, '#06B6D4', zone.radius);
+    this.spawnBurst(u.x, u.y, '#06B6D4', 6, 'spark');
+    return true;
+  }
+
+  private fireHqOrbitalScan(hq: Headquarter, targetPos: Vec2): boolean {
+    if (hq.destroyed || hq.hqFinal !== 'command_orbital' || (hq.specialCooldown ?? 0) > 0) {
+      return false;
+    }
+    hq.specialCooldown = HQ_FINAL_SPECS.command_orbital.activeCooldownSec ?? 26;
+    const zone = createOrbitalProxyZone(hq.faction, targetPos, () => this.proxySeq++);
+    this.proxyZones.push(zone);
+    this.spawnRing(zone.x, zone.y, '#14B8A6', zone.radius);
+    this.spawnBurst(zone.x, zone.y, '#2DD4BF', 14, 'spark');
+    return true;
+  }
+
+  private fireHqTacticalMissile(hq: Headquarter, targetPos: Vec2): boolean {
+    if (hq.destroyed || hq.hqFinal !== 'barrage_tactical' || (hq.specialCooldown ?? 0) > 0) {
+      return false;
+    }
+    hq.specialCooldown = HQ_FINAL_SPECS.barrage_tactical.activeCooldownSec ?? 22;
+    const isInsideProxy = isPointInsideFriendlyProxyZone(
+      targetPos,
+      hq.faction,
+      this.proxyZones,
+      (a, b) => !this.isHostile(a, b)
+    );
+    const splash = isInsideProxy ? Math.round(95 * 1.18) : 95;
+    this.fireProjectile(
+      hq.id,
+      hq.faction,
+      hq.x,
+      hq.y,
+      targetPos.x,
+      targetPos.y,
+      null,
+      240,
+      'explosive',
+      'ground',
+      splash,
+      true,
+      true,
+      '#EF4444',
+      420,
+      {
+        projectileKind: 'tactical_missile',
+        isInterceptableMissile: true,
+      }
+    );
+    this.spawnRing(hq.x, hq.y, '#EF4444', 52);
+    if (!this.silentCombat) soundEngine.playShot('cannon');
+    return true;
+  }
+
+  public fireBuildingSilo(silo: Building, targetPos: Vec2): boolean {
+    if (silo.hp <= 0 || silo.isRuin || silo.underConstruction) return false;
+    const bSpec = BUILDING_SPECS[silo.type];
+    if (silo.type !== 'missile_silo' && silo.type !== 'nuke_silo') return false;
+
+    const ownerEcon =
+      silo.faction === 'player'
+        ? this.economy
+        : this.bots.find((b) => b.faction === silo.faction)?.economy;
+    const gold = ownerEcon?.gold ?? 0;
+    const check = canSiloFireAt(
+      silo,
+      targetPos,
+      this.proxyZones,
+      (a, b) => !this.isHostile(a, b),
+      gold
+    );
+    if (!check.ok) {
+      if (silo.faction === 'player' && check.reason) {
+        this.showNotice(check.reason, 'warning');
+        soundEngine.playClick(300);
+      }
+      return false;
+    }
+
+    const cost = bSpec.launchCost ?? 0;
+    if (silo.faction === 'player') {
+      this.economy.gold -= cost;
+      this.economy.totalSpent += cost;
+      this.stats.goldSpent += cost;
+    }
+    silo.siloCooldown = bSpec.launchCooldown ?? 40;
+    silo.siloHatchOpen = 1;
+
+    if (silo.type === 'missile_silo') {
+      const inProxy = check.inProxy;
+      const splash = inProxy ? Math.round(92 * 1.18) : 92;
+      this.fireProjectile(
+        silo.id,
+        silo.faction,
+        silo.x,
+        silo.y,
+        targetPos.x,
+        targetPos.y,
+        null,
+        215,
+        'explosive',
+        'ground',
+        splash,
+        true,
+        true,
+        '#F97316',
+        365,
+        {
+          projectileKind: 'cruise_missile',
+          isInterceptableMissile: true,
+        }
+      );
+      this.spawnRing(silo.x, silo.y, '#F97316', 44);
+      this.spawnBurst(silo.x, silo.y, '#CBD5E1', 6, 'smoke');
+      if (!this.silentCombat) soundEngine.playSalvo();
+      return true;
+    }
+
+    // ТЯО Шахта: 4.5s lock-on timer linked to Proxy zone/signaler
+    const guidingZone = check.matchingProxy;
+    const sourceUnit = guidingZone?.sourceUnitId
+      ? this.units.find((u) => u.id === guidingZone.sourceUnitId && u.hp > 0)
+      : undefined;
+    const lockDur = bSpec.nukeLockTime ?? 4.5;
+    this.pendingNukes.push({
+      id: `nuke_${this.nukeSeq++}`,
+      siloId: silo.id,
+      faction: silo.faction,
+      x: targetPos.x,
+      y: targetPos.y,
+      timer: lockDur,
+      maxTimer: lockDur,
+      sourceProxyId: guidingZone?.id ?? '',
+      sourceUnitId: sourceUnit?.id ?? null,
+      color: this.getFactionColor(silo.faction),
+    });
+    this.spawnRing(targetPos.x, targetPos.y, '#FACC15', 75);
+    if (!this.silentCombat) soundEngine.playNukeSiren();
+    if (!this.isBackgroundDemo) {
+      this.showNotice(
+        'ВНИМАНИЕ: Зафиксирован пуск ТЯО! Уничтожьте наводчика за 4.5с!',
+        'critical',
+        4.6,
+        { logToChat: true, chatCategory: 'alert', senderName: 'СПРН' }
+      );
+    }
+    return true;
+  }
+
+  public triggerSelectedAbility(targetPos?: Vec2): boolean {
+    if (this.phase !== 'playing' || this.isSpectatingMatch()) return false;
+
+    if (this.selectedUnitIds.size > 0) {
+      const sel = this.units.filter(
+        (u) => u.faction === 'player' && u.hp > 0 && !u.boardedInId && this.selectedUnitIds.has(u.id)
+      );
+      if (sel.some((u) => u.specId === 'veh_howitzer')) {
+        return this.toggleHowitzerDeployForSelected();
+      }
+      const signalers = sel.filter((u) => UNIT_SPECS[u.specId].isSignaler);
+      if (signalers.length > 0) {
+        const ready = signalers.find((u) => (u.proxyCooldown ?? 0) <= 0);
+        if (!ready) {
+          const minCd = Math.ceil(Math.min(...signalers.map((u) => u.proxyCooldown ?? 0)));
+          this.showNotice(`Прокси на перезарядке (${minCd}с)`, 'warning');
+          soundEngine.playClick(340);
+          return false;
+        }
+        if (targetPos) {
+          this.deployUnitProxy(ready, targetPos);
+          this.abilityAimMode = null;
+          soundEngine.playClick(740);
+          this.showNotice('Прокси-зона наведения развёрнута!', 'milestone');
+          this.emitHud();
+          return true;
+        }
+        this.setAbilityAimMode('proxy');
+        return true;
+      }
+      return false;
+    }
+
+    if (this.selectedBuildingId) {
+      const silo = this.buildings.find(
+        (b) =>
+          b.id === this.selectedBuildingId &&
+          b.faction === 'player' &&
+          b.hp > 0 &&
+          !b.isRuin &&
+          !b.underConstruction &&
+          (b.type === 'missile_silo' || b.type === 'nuke_silo')
+      );
+      if (silo) {
+        const spec = BUILDING_SPECS[silo.type];
+        if ((silo.siloCooldown ?? 0) > 0) {
+          this.showNotice(
+            `Шахта перезаряжается (${Math.ceil(silo.siloCooldown ?? 0)}с)`,
+            'warning'
+          );
+          return false;
+        }
+        if (this.economy.gold < (spec.launchCost ?? 0)) {
+          this.showNotice(`Нужно ${spec.launchCost} золота для пуска`, 'warning');
+          return false;
+        }
+        if (targetPos) {
+          const fired = this.fireBuildingSilo(silo, targetPos);
+          this.abilityAimMode = null;
+          this.emitHud();
+          return fired;
+        }
+        this.setAbilityAimMode(silo.type === 'nuke_silo' ? 'silo_nuke' : 'silo_missile');
+        return true;
+      }
+    }
+
+    if (this.selectedHqFaction === 'player') {
+      const hq = this.getHq('player');
+      if (!hq || hq.destroyed) return false;
+      if (hq.hqFinal === 'barrage_tactical') {
+        if ((hq.specialCooldown ?? 0) > 0) {
+          this.showNotice(`Тактическая ракета перезаряжается (${Math.ceil(hq.specialCooldown ?? 0)}с)`, 'warning');
+          return false;
+        }
+        if (targetPos) {
+          this.fireHqTacticalMissile(hq, targetPos);
+          this.abilityAimMode = null;
+          this.showNotice('Запуск тактической ракеты!', 'milestone');
+          this.emitHud();
+          return true;
+        }
+        this.setAbilityAimMode('tactical_missile');
+        return true;
+      }
+      if (hq.hqFinal === 'command_orbital') {
+        if ((hq.specialCooldown ?? 0) > 0) {
+          this.showNotice(`Орбитальный скан на перезарядке (${Math.ceil(hq.specialCooldown ?? 0)}с)`, 'warning');
+          return false;
+        }
+        if (targetPos) {
+          this.fireHqOrbitalScan(hq, targetPos);
+          this.abilityAimMode = null;
+          soundEngine.playClick(760);
+          this.showNotice('Орбитальная Прокси-зона активирована (15с)!', 'milestone');
+          this.emitHud();
+          return true;
+        }
+        this.setAbilityAimMode('orbital');
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private executeAbilityAimAt(targetPos: Vec2): boolean {
+    if (!this.abilityAimMode) return false;
+    const mode = this.abilityAimMode;
+    if (mode === 'proxy') {
+      const ready = this.units.find(
+        (u) =>
+          u.faction === 'player' &&
+          u.hp > 0 &&
+          !u.boardedInId &&
+          this.selectedUnitIds.has(u.id) &&
+          UNIT_SPECS[u.specId].isSignaler &&
+          (u.proxyCooldown ?? 0) <= 0
+      ) ??
+        this.units.find(
+          (u) =>
+            u.faction === 'player' &&
+            u.hp > 0 &&
+            !u.boardedInId &&
+            UNIT_SPECS[u.specId].isSignaler &&
+            (u.proxyCooldown ?? 0) <= 0
+        );
+      this.abilityAimMode = null;
+      if (ready && this.deployUnitProxy(ready, targetPos)) {
+        soundEngine.playClick(740);
+        this.showNotice('Прокси-зона наведения развёрнута!', 'milestone');
+        this.emitHud();
+        return true;
+      }
+      this.emitHud();
+      return false;
+    }
+
+    if (mode === 'silo_missile' || mode === 'silo_nuke') {
+      const targetType = mode === 'silo_nuke' ? 'nuke_silo' : 'missile_silo';
+      const silo =
+        this.buildings.find(
+          (b) =>
+            b.id === this.selectedBuildingId &&
+            b.faction === 'player' &&
+            b.type === targetType &&
+            b.hp > 0 &&
+            !b.isRuin &&
+            !b.underConstruction
+        ) ??
+        this.buildings.find(
+          (b) =>
+            b.faction === 'player' &&
+            b.type === targetType &&
+            b.hp > 0 &&
+            !b.isRuin &&
+            !b.underConstruction &&
+            (b.siloCooldown ?? 0) <= 0
+        );
+      if (silo && this.fireBuildingSilo(silo, targetPos)) {
+        this.abilityAimMode = null;
+        this.emitHud();
+        return true;
+      }
+      // Keep aim mode active on invalid nuke placement (e.g. clicked outside proxy) so player sees feedback cleanly
+      this.emitHud();
+      return false;
+    }
+
+    const hq = this.getHq('player');
+    this.abilityAimMode = null;
+    if (!hq || hq.destroyed) {
+      this.emitHud();
+      return false;
+    }
+    if (mode === 'orbital' && this.fireHqOrbitalScan(hq, targetPos)) {
+      soundEngine.playClick(760);
+      this.showNotice('Орбитальная Прокси-зона активирована (15с)!', 'milestone');
+      this.emitHud();
+      return true;
+    }
+    if (mode === 'tactical_missile' && this.fireHqTacticalMissile(hq, targetPos)) {
+      this.showNotice('Запуск тактической ракеты!', 'milestone');
+      this.emitHud();
+      return true;
+    }
+    this.emitHud();
+    return false;
   }
 
   public toggleAutoUpgradeHq(): boolean {
@@ -2302,7 +3003,9 @@ export class GameEngine {
   }
 
   public getDockTotalPages(tab: DockTab = this.dockTab): number {
-    if (tab === 'build') return 1;
+    if (tab === 'build') {
+      return Math.max(1, Math.ceil(BUILDING_LIST.length / 6));
+    }
     const count = UNIT_LIST.filter((u) => u.category === tab).length;
     return Math.max(1, Math.ceil(count / 6));
   }
@@ -2337,7 +3040,7 @@ export class GameEngine {
     if (slotIdx < 0 || slotIdx >= 6) return;
 
     if (this.dockTab === 'build') {
-      const building = BUILDING_LIST[slotIdx];
+      const building = BUILDING_LIST[this.dockPage * 6 + slotIdx];
       if (!building) return;
       const activePlayerHq = this.getHq('player');
       if (!activePlayerHq || activePlayerHq.destroyed) {
@@ -2517,6 +3220,12 @@ export class GameEngine {
       return null;
     }
     const spec = UNIT_SPECS[specId];
+    const reqLvl = spec.requiredEconLevel ?? 0;
+    if (activePlayerHq.econLevel < reqLvl) {
+      soundEngine.playClick(260);
+      this.showNotice(`«${spec.shortName}» открывается на ${reqLvl + 1} уровне штаба`, 'warning');
+      return null;
+    }
     if (this.economy.gold < spec.cost) {
       const enq = enqueueProductionUnits(
         this.productionQueue,
@@ -2563,6 +3272,12 @@ export class GameEngine {
       return [];
     }
     const spec = UNIT_SPECS[specId];
+    const reqLvl = spec.requiredEconLevel ?? 0;
+    if (activePlayerHq.econLevel < reqLvl) {
+      soundEngine.playClick(260);
+      this.showNotice(`«${spec.shortName}» открывается на ${reqLvl + 1} уровне штаба`, 'warning');
+      return [];
+    }
     const affordableCount = Math.min(maxCount, Math.floor(this.economy.gold / spec.cost));
     if (affordableCount < maxCount && this.batchShortageMode === 'cancel') {
       this.emitDockSlotFeedback(specId, 'no_gold', 0, true, 0);
@@ -2678,9 +3393,16 @@ export class GameEngine {
       vx: 0,
       vy: 0,
       angle: facing,
+      turretAngle: facing,
       hp: spec.maxHp,
       maxHp: spec.maxHp,
       reloadTimer: 0,
+      weaponReloadTimers: getUnitWeapons(spec).map(() => 0),
+      deployState: spec.requiresDeploy ? 'packed' : undefined,
+      deployTimer: 0,
+      proxyCooldown: 0,
+      stealthRevealedTimer: 0,
+      salvoQueue: [],
       order: 'idle',
       targetPos: null,
       targetEntityId: null,
@@ -2815,11 +3537,33 @@ export class GameEngine {
 
   public setBuildMode(type: BuildingType | null) {
     if (this.isSpectatingMatch()) return;
+    if (type !== null && this.buildMode !== type) {
+      const activePlayerHq = this.getHq('player');
+      const spec = BUILDING_SPECS[type];
+      const reqLvl = spec.requiredEconLevel ?? 0;
+      if (activePlayerHq && activePlayerHq.econLevel < reqLvl) {
+        soundEngine.playClick(260);
+        this.showNotice(
+          `«${spec.shortName}» открывается на ${reqLvl + 1} уровне штаба`,
+          'warning'
+        );
+        return;
+      }
+      if (!canBuildUnderFactionLimit(this.buildings, 'player', type).ok) {
+        soundEngine.playClick(260);
+        this.showNotice(
+          `Достигнут лимит «${spec.shortName}» (макс. ${spec.maxPerFaction})`,
+          'warning'
+        );
+        return;
+      }
+    }
     this.buildMode = this.buildMode === type ? null : type;
     if (this.buildMode) {
       this.patrolMode = false;
       this.patrolDraftPoints = [];
       this.pingMode = null;
+      this.abilityAimMode = null;
       soundEngine.playClick(680);
     }
     this.emitHud();
@@ -2834,6 +3578,7 @@ export class GameEngine {
     this.buildMode = null;
     this.patrolMode = false;
     this.patrolDraftPoints = [];
+    this.abilityAimMode = null;
     this.pingMode = kind;
     this.lastPingFeedback = { kind, active: true, nonce: this.pingFeedbackSeq++ };
     soundEngine.playClick(640);
@@ -3235,6 +3980,7 @@ export class GameEngine {
     }
     this.buildMode = null;
     this.pingMode = null;
+    this.abilityAimMode = null;
     this.patrolMode = true;
     this.patrolDraftPoints = [];
     this.lastPatrolFeedback = { active: true, nonce: this.patrolFeedbackSeq++ };
@@ -3375,8 +4121,17 @@ export class GameEngine {
       return false;
     }
     const spec = BUILDING_SPECS[this.buildMode];
+    const reqLvl = spec.requiredEconLevel ?? 0;
+    if (activePlayerHq.econLevel < reqLvl) {
+      this.showNotice(`«${spec.shortName}» открывается на ${reqLvl + 1} уровне штаба`, 'warning');
+      return false;
+    }
     if (this.economy.gold < spec.cost) {
       this.showNotice(`Недостаточно золота (${spec.cost} з)`);
+      return false;
+    }
+    if (!canBuildUnderFactionLimit(this.buildings, 'player', this.buildMode).ok) {
+      this.showNotice(`Достигнут лимит «${spec.shortName}» (макс. ${spec.maxPerFaction})`, 'warning');
       return false;
     }
     const check = canPlaceBuilding(
@@ -3386,7 +4141,10 @@ export class GameEngine {
       worldX,
       worldY,
       spec.radius,
-      (x, y) => isPointOnIsland(this.map, x, y)
+      (x, y) => isPointOnIsland(this.map, x, y),
+      this.hqs,
+      (a, b) => this.isHostile(a, b),
+      this.buildMode
     );
     if (!check.ok) {
       this.showNotice(check.reason ?? 'Невозможно построить здесь');
@@ -3412,26 +4170,38 @@ export class GameEngine {
     type: BuildingType,
     x: number,
     y: number,
-    faction: FactionId
+    faction: FactionId,
+    instant = false
   ): Building {
     const spec = BUILDING_SPECS[type];
     const hq = this.getHq(faction);
     const dir = hq ? Math.atan2(this.map.islandCenter.y - hq.y, this.map.islandCenter.x - hq.x) : 0;
+    const underConstruction = !instant && !this.isBackgroundDemo && spec.buildTime > 0;
     const b: Building = {
       id: `b_${this.nextId++}`,
       type,
       faction,
       x,
       y,
-      hp: spec.maxHp,
+      hp: underConstruction ? Math.max(25, Math.round(spec.maxHp * 0.25)) : spec.maxHp,
       maxHp: spec.maxHp,
       radius: spec.radius,
       garrisonIds: [],
       reloadTimer: 0,
+      weaponReloadTimers: spec.weapons ? spec.weapons.map(() => 0) : undefined,
       turretAngle: dir,
+      radarAngle: dir,
+      recoil: 0,
+      siloCooldown: 0,
+      siloHatchOpen: underConstruction ? 0 : 1,
       hitFlash: 0,
+      buildProgress: underConstruction ? 0 : 1,
+      underConstruction,
     };
     this.buildings.push(b);
+    if (!underConstruction && faction === 'player') {
+      this.refreshPlayerIncomePerSec();
+    }
     return b;
   }
 
@@ -3733,18 +4503,25 @@ export class GameEngine {
     const spec = UNIT_SPECS[transport.specId];
     if (spec.category === 'air' && !isPointOnIsland(this.map, transport.x, transport.y)) {
       if (transport.faction === 'player') {
-        this.showNotice('Вертолёт может высаживать десант только над сушей');
+        this.showNotice('Авиадесант можно высаживать только над сушей');
       }
       return 0;
     }
+    const navGrid = this.getNavigationGrid();
     let count = 0;
     transport.passengers.forEach((pid, idx) => {
       const p = this.units.find((u) => u.id === pid);
       if (p && p.hp > 0) {
         const a = (idx / Math.max(1, transport.passengers.length)) * Math.PI * 2;
+        const rawX = transport.x + Math.cos(a) * (spec.radius + 18);
+        const rawY = transport.y + Math.sin(a) * (spec.radius + 18);
+        const pDomain = getNavDomainForSpec(p.specId);
+        const dropPt = pDomain
+          ? navGrid.findClosestPassablePoint(rawX, rawY, pDomain, transport.x, transport.y)
+          : { x: rawX, y: rawY };
         p.boardedInId = null;
-        p.x = transport.x + Math.cos(a) * (spec.radius + 14);
-        p.y = transport.y + Math.sin(a) * (spec.radius + 14);
+        p.x = dropPt.x;
+        p.y = dropPt.y;
         p.order = 'idle';
         p.targetEntityId = null;
         p.targetPos = null;
@@ -3836,6 +4613,10 @@ export class GameEngine {
     }
 
     if (button === 0) {
+      if (this.abilityAimMode) {
+        this.executeAbilityAimAt(this.mouseWorld);
+        return;
+      }
       const isAltPing =
         altKey || this.keysHeld.has('AltLeft') || this.keysHeld.has('AltRight');
       if (isAltPing && this.hasLivingAlliedBots()) {
@@ -3859,6 +4640,10 @@ export class GameEngine {
       this.boxSelectStart = { x: sx, y: sy };
       this.boxSelectCurrent = { x: sx, y: sy };
     } else if (button === 2) {
+      if (this.abilityAimMode) {
+        this.cancelAbilityAimMode();
+        return;
+      }
       if (this.pingMode) {
         this.cancelPingMode();
         return;
@@ -4502,12 +5287,13 @@ export class GameEngine {
     );
     if (selected.length === 0) return;
 
-    // 1. Check hostile enemy unit target (never attack allied team units)
+    // 1. Check hostile enemy unit target (never attack allied team units or hidden stealthed units)
     const enemyUnit = this.units.find(
       (u) =>
         this.isHostile('player', u.faction) &&
         u.hp > 0 &&
         !u.boardedInId &&
+        !this.isUnitStealthedFromViewer(u) &&
         distance(wx, wy, u.x, u.y) <= UNIT_SPECS[u.specId].radius + 12
     );
     if (enemyUnit) {
@@ -4580,7 +5366,7 @@ export class GameEngine {
 
       if (targetSpec.transportCapacity && targetSpec.transportCapacity > 0) {
         for (const u of selected) {
-          if (UNIT_SPECS[u.specId].category === 'infantry') {
+          if (canUnitBoardTransport(u, alliedUnit, this.units)) {
             this.applyUnitOrder(
               u,
               'board_unit',
@@ -4841,6 +5627,36 @@ export class GameEngine {
       onTeamRadio: (faction, message, tone) => {
         this.emitTeamRadio(faction, message, tone);
       },
+      selectHqBranch: (hq, branch) => {
+        if (canSelectHqBranch(hq, branch)) {
+          hq.hqBranch = branch;
+        }
+      },
+      selectHqFinal: (hq, final) => {
+        applyHqFinalSelection(hq, final);
+      },
+      deployProxy: (unit, targetPos) => {
+        this.deployUnitProxy(unit, targetPos);
+      },
+      fireOrbitalScan: (hq, targetPos) => {
+        this.fireHqOrbitalScan(hq, targetPos);
+      },
+      fireTacticalMissile: (hq, targetPos) => {
+        this.fireHqTacticalMissile(hq, targetPos);
+      },
+      toggleHowitzerDeploy: (unit) => {
+        if (unit.specId !== 'veh_howitzer') return;
+        const st = unit.deployState ?? 'packed';
+        if (st === 'packed') {
+          unit.deployState = 'deploying';
+          unit.deployTimer = UNIT_SPECS.veh_howitzer.deployDuration ?? 1.8;
+        } else if (st === 'deployed') {
+          unit.deployState = 'packing';
+          unit.deployTimer = 0.9;
+        }
+      },
+      fireSiloMissile: (silo, targetPos) => this.fireBuildingSilo(silo, targetPos),
+      fireNukeSilo: (silo, targetPos) => this.fireBuildingSilo(silo, targetPos),
     };
   }
 
@@ -5114,13 +5930,58 @@ export class GameEngine {
         this.hostility,
         this.getEffectiveBattleMode(),
         this.getActiveTeamMap(),
-        this.economySpeed
+        this.economySpeed,
+        this.proxyZones
       );
+
+      this.proxyZones = updateProxyZones(this.proxyZones, stepDt);
+      this.activeRevealSources = collectStealthRevealSources(
+        this.units,
+        this.hqs,
+        this.buildings,
+        this.proxyZones
+      );
+      this.ewJamFields = collectEwJamFields(this.units);
+
+      // Pending Nuke Launches: verify Signaler/Proxy guidance or detonate
+      const nukeRes = stepPendingNukeLaunches(
+        this.pendingNukes,
+        stepDt,
+        this.proxyZones,
+        this.units,
+        this.hqs,
+        this.buildings,
+        (a, b) => !this.isHostile(a, b)
+      );
+      this.pendingNukes = nukeRes.remaining;
+      for (const aborted of nukeRes.newlyAborted) {
+        const silo = this.buildings.find((b) => b.id === aborted.siloId);
+        if (silo) {
+          silo.siloCooldown = Math.round((BUILDING_SPECS.nuke_silo.launchCooldown ?? 90) * 0.45);
+        }
+        this.spawnRing(aborted.x, aborted.y, '#94A3B8', 56);
+        if (!this.isBackgroundDemo) {
+          this.showNotice('Пуск ТЯО сорван: наводчик или Прокси-зона уничтожены!', 'milestone', 4.0);
+        }
+      }
+      for (const det of nukeRes.readyToDetonate) {
+        this.executeNuclearStrike(det.faction, det.x, det.y);
+      }
 
       this.updateHqs(stepDt);
       this.updateBuildings(stepDt);
       this.updateUnits(stepDt);
       this.updateProjectiles(stepDt);
+
+      // Step Stage 2 VFX pools cleanly off React state
+      this.heatFlares = stepHeatFlares(this.heatFlares, stepDt);
+      this.vehicleWrecks = stepVehicleWrecks(this.vehicleWrecks, stepDt, (x, y) => {
+        this.spawnBurst(x, y, '#475569', 2, 'smoke');
+      });
+      this.treadTracks = stepTreadTracks(this.treadTracks, stepDt);
+      this.waterRipples = stepWaterRipples(this.waterRipples, stepDt);
+      this.nukeFlashes = stepNukeFlashes(this.nukeFlashes, stepDt);
+      stepScorchMarks(this.scorchMarks, stepDt);
 
       for (let i = this.units.length - 1; i >= 0; i--) {
         const u = this.units[i];
@@ -5254,17 +6115,73 @@ export class GameEngine {
       if (hq.turretReloadTimer > 0) {
         hq.turretReloadTimer = Math.max(0, hq.turretReloadTimer - dt);
       }
-      const stats = getHqTurretStats(hq.econLevel);
+      if ((hq.branchCooldown ?? 0) > 0) {
+        hq.branchCooldown = Math.max(0, (hq.branchCooldown ?? 0) - dt);
+      }
+      if ((hq.specialCooldown ?? 0) > 0) {
+        hq.specialCooldown = Math.max(0, (hq.specialCooldown ?? 0) - dt);
+      }
+      if ((hq.proInterceptCooldown ?? 0) > 0) {
+        hq.proInterceptCooldown = Math.max(0, (hq.proInterceptCooldown ?? 0) - dt);
+      }
+
+      const profile = getHqCombatProfile(hq);
+
+      // Bastion Citadel passive repair of nearby structures
+      const repairedBlds = repairNearbyBuildingsFromCitadel(hq, this.buildings, dt);
+      if (repairedBlds.length > 0 && Math.random() < 0.08) {
+        const rb = repairedBlds[0];
+        this.spawnBurst(rb.x, rb.y, '#3B82F6', 1, 'heal');
+      }
+
+      // Bastion Aegis PRO Dome intercepts hostile missiles
+      if (profile.proDomeRadius > 0 && (hq.proInterceptCooldown ?? 0) <= 0) {
+        for (const p of this.projectiles) {
+          if (p.intercepted || !p.isInterceptableMissile || !this.isHostile(hq.faction, p.faction)) {
+            continue;
+          }
+          if (distance(hq.x, hq.y, p.x, p.y) <= profile.proDomeRadius) {
+            p.intercepted = true;
+            hq.proInterceptCooldown = profile.proInterceptCooldown;
+            this.spawnBurst(p.x, p.y, '#06B6D4', 9, 'spark');
+            this.spawnRing(p.x, p.y, '#06B6D4', 30);
+            if (!this.silentCombat) soundEngine.playShot('aa');
+            break;
+          }
+        }
+      }
+
+      // Direct HQ turret targeting (respecting branch/final profile, air altitudes & stealth)
       let target: Unit | null = null;
-      let bestDist = stats.range;
+      let bestDist = profile.turretRange;
       for (const other of this.units) {
         if (!this.isHostile(hq.faction, other.faction) || other.hp <= 0 || other.boardedInId) continue;
+        if (this.isUnitStealthedFromFaction(other, hq.faction)) continue;
+        const oSpec = UNIT_SPECS[other.specId];
+        const isAir = oSpec.category === 'air';
+        if (
+          !canTargetDomain(
+            profile.turretTargetDomain,
+            isAir,
+            profile.turretAltitudes,
+            oSpec.skyAltitude
+          )
+        ) {
+          continue;
+        }
         const d = distance(hq.x, hq.y, other.x, other.y);
         if (d <= bestDist) {
-          const oSpec = UNIT_SPECS[other.specId];
           if (
-            oSpec.category !== 'air' &&
-            isLineBlockedByObstacle(hq.x, hq.y, other.x, other.y, this.map.obstacles, false)
+            isDirectFireBlocked(
+              hq.x,
+              hq.y,
+              other.x,
+              other.y,
+              this.map.obstacles,
+              this.buildings,
+              profile.turretArcing,
+              { isTargetAir: isAir }
+            )
           ) {
             continue;
           }
@@ -5272,37 +6189,114 @@ export class GameEngine {
           bestDist = d;
         }
       }
-      if (target) {
-        hq.turretAngle = Math.atan2(target.y - hq.y, target.x - hq.x);
+
+      let aimTargetPos: Vec2 | null = target ? { x: target.x, y: target.y } : null;
+      let aimEntityId: string | null = target ? target.id : null;
+
+      // Barrage Salvo / Tactical HQ battery can also shell inside allied Proxy zones
+      if (!aimTargetPos && profile.proxyBoosted) {
+        const proxyTarget = findProxyTargetForArtillery(
+          { x: hq.x, y: hq.y },
+          hq.faction,
+          profile.turretRange,
+          this.proxyZones,
+          this.units,
+          this.buildings,
+          this.hqs,
+          (a, b) => !this.isHostile(a, b),
+          (a, b) => this.isHostile(a, b),
+          this.activeRevealSources
+        );
+        if (proxyTarget) {
+          aimTargetPos = proxyTarget.targetPos;
+          aimEntityId = proxyTarget.targetEntityId;
+        }
+      }
+
+      if (aimTargetPos) {
+        hq.turretAngle = Math.atan2(aimTargetPos.y - hq.y, aimTargetPos.x - hq.x);
         if (hq.turretReloadTimer <= 0) {
-          hq.turretReloadTimer = stats.reload;
-          this.fireProjectile(
-            hq.id,
-            hq.faction,
-            hq.x + Math.cos(hq.turretAngle) * 18,
-            hq.y + Math.sin(hq.turretAngle) * 18,
-            target.x,
-            target.y,
-            target.id,
-            stats.damage,
-            'kinetic',
-            'both',
-            0,
-            false,
-            false,
-            hq.color,
-            620
-          );
-          if (!this.silentCombat) soundEngine.playShot('light');
+          hq.turretReloadTimer = profile.turretReload;
+          const burst = Math.max(1, profile.turretBurstCount);
+          const inFriendlyProxy =
+            profile.proxyBoosted &&
+            isPointInsideFriendlyProxyZone(
+              aimTargetPos,
+              hq.faction,
+              this.proxyZones,
+              (a, b) => !this.isHostile(a, b)
+            );
+          const splash =
+            inFriendlyProxy && profile.turretSplash > 0
+              ? Math.round(profile.turretSplash * 1.18)
+              : profile.turretSplash;
+          const color =
+            profile.turretDamageType === 'aa'
+              ? '#06B6D4'
+              : profile.turretDamageType === 'explosive'
+                ? '#F97316'
+                : profile.turretDamageType === 'ap'
+                  ? '#EF4444'
+                  : hq.color;
+
+          for (let bIdx = 0; bIdx < burst; bIdx++) {
+            const spread = burst > 1 ? (bIdx - (burst - 1) / 2) * 16 : 0;
+            const perpAngle = hq.turretAngle + Math.PI / 2;
+            const tx = aimTargetPos.x + Math.cos(perpAngle) * spread;
+            const ty = aimTargetPos.y + Math.sin(perpAngle) * spread;
+            this.fireProjectile(
+              hq.id,
+              hq.faction,
+              hq.x + Math.cos(hq.turretAngle) * 18,
+              hq.y + Math.sin(hq.turretAngle) * 18,
+              tx,
+              ty,
+              burst === 1 ? aimEntityId : null,
+              profile.turretDamage,
+              profile.turretDamageType,
+              profile.turretTargetDomain,
+              splash,
+              profile.turretArcing,
+              profile.turretArcing,
+              color,
+              profile.turretProjectileSpeed,
+              {
+                targetAltitudes: profile.turretAltitudes,
+                projectileKind: profile.turretArcing
+                  ? 'rocket'
+                  : profile.turretDamageType === 'aa'
+                    ? 'aa_missile'
+                    : 'bullet',
+                isInterceptableMissile: profile.turretDamageType === 'explosive' && burst > 1,
+              }
+            );
+          }
+          if (!this.silentCombat) {
+            soundEngine.playShot(
+              profile.turretDamageType === 'aa'
+                ? 'aa'
+                : profile.turretDamage >= 32
+                  ? 'cannon'
+                  : 'light'
+            );
+          }
         }
       }
     }
   }
 
   private updateBuildings(dt: number) {
+    const activeNukeSiloIds = new Set(this.pendingNukes.map((n) => n.siloId));
+    const jammedBuildingIds = getAircraftReloadPenaltySummary(
+      this.buildings,
+      this.ewJamFields,
+      (a, b) => this.isHostile(a, b)
+    );
+
     for (const b of this.buildings) {
       if (b.hp <= 0) continue;
       if (b.hitFlash > 0) b.hitFlash = Math.max(0, b.hitFlash - dt);
+      if ((b.recoil ?? 0) > 0) b.recoil = Math.max(0, (b.recoil ?? 0) - dt * 4.6);
 
       if (b.isRuin) {
         b.ruinFade = Math.min(1, (b.ruinFade ?? 0) + dt * 1.45);
@@ -5311,18 +6305,64 @@ export class GameEngine {
 
       const bSpec = BUILDING_SPECS[b.type];
 
+      if (b.underConstruction) {
+        const buildTime = Math.max(1, bSpec.buildTime || 6);
+        const speedMult = computeBuildingConstructionSpeedMult(
+          b,
+          this.buildings,
+          this.hqs,
+          this.units,
+          (a, c) => this.isHostile(a, c)
+        );
+        const prevProg = b.buildProgress ?? 0;
+        const nextProg = Math.min(1, prevProg + (dt * speedMult) / buildTime);
+        b.buildProgress = nextProg;
+        const prevHpFrac = 0.25 + prevProg * 0.75;
+        const nextHpFrac = 0.25 + nextProg * 0.75;
+        b.hp = Math.min(b.maxHp, b.hp + (nextHpFrac - prevHpFrac) * b.maxHp);
+        if (nextProg >= 1) {
+          b.underConstruction = false;
+          b.buildProgress = 1;
+          b.siloHatchOpen = 1;
+          this.spawnRing(b.x, b.y, '#10B981', b.radius * 1.45);
+          if (b.faction === 'player') {
+            this.refreshPlayerIncomePerSec();
+            if (b.type === 'extractor') this.emitHud();
+          }
+        }
+        continue;
+      }
+
+      // Radar dish sweep
+      if (b.type === 'radar_station') {
+        b.radarAngle = ((b.radarAngle ?? b.turretAngle) + dt * 1.45) % (Math.PI * 2);
+      }
+
+      // Silo cooldown & hatch animation
+      if (b.type === 'missile_silo' || b.type === 'nuke_silo') {
+        if ((b.siloCooldown ?? 0) > 0) {
+          b.siloCooldown = Math.max(0, (b.siloCooldown ?? 0) - dt);
+        }
+        const targetOpen =
+          activeNukeSiloIds.has(b.id) || (b.siloCooldown ?? 0) <= 0 ? 1 : 0;
+        const curOpen = b.siloHatchOpen ?? 1;
+        b.siloHatchOpen = curOpen + (targetOpen - curOpen) * Math.min(1, dt * 4.5);
+      }
+
+      // Repair Depot heals both vehicles and nearby infantry
       if (bSpec.repairsVehicles) {
+        const repairR = bSpec.repairRadius ?? b.radius + 58;
+        const vehRate = bSpec.repairRateVehicle ?? 18;
+        const infRate = bSpec.healRateInfantry ?? 10;
         for (const u of this.units) {
-          if (
-            u.faction === b.faction &&
-            u.hp > 0 &&
-            !u.boardedInId &&
-            UNIT_SPECS[u.specId].category === 'vehicle' &&
-            distance(u.x, u.y, b.x, b.y) <= b.radius + 54
-          ) {
-            u.repairedByDepot = true;
+          if (u.faction !== b.faction || u.hp <= 0 || u.boardedInId) continue;
+          const uCat = UNIT_SPECS[u.specId].category;
+          if (uCat !== 'vehicle' && uCat !== 'infantry') continue;
+          if (distance(u.x, u.y, b.x, b.y) <= repairR) {
+            if (uCat === 'vehicle') u.repairedByDepot = true;
+            const rate = uCat === 'vehicle' ? vehRate : infRate;
             if (u.hp < u.maxHp) {
-              u.hp = Math.min(u.maxHp, u.hp + 12 * dt);
+              u.hp = Math.min(u.maxHp, u.hp + rate * dt);
               if (Math.random() < 0.08) {
                 this.spawnBurst(u.x, u.y, '#10B981', 1, 'heal');
               }
@@ -5331,41 +6371,195 @@ export class GameEngine {
         }
       }
 
-      if (bSpec.attackDamage > 0 && bSpec.attackType && bSpec.targetDomain) {
-        if (b.reloadTimer > 0) b.reloadTimer -= dt;
-        const target = this.findNearestEnemyUnit(
+      // EW jamming & Friendly Radar reload boost
+      const jammed =
+        jammedBuildingIds.has(b.id) ||
+        isPositionEwJammed(
           b.x,
           b.y,
           b.faction,
-          bSpec.attackRange,
-          bSpec.targetDomain,
-          b.type === 'aa_turret'
+          this.ewJamFields,
+          (a, c) => this.isHostile(a, c)
         );
-        if (target) {
-          b.turretAngle = Math.atan2(target.y - b.y, target.x - b.x);
-          if (b.reloadTimer <= 0) {
-            b.reloadTimer = bSpec.attackReload;
+      const radarBoost = isPointBoostedByFriendlyRadar(
+        b.x,
+        b.y,
+        b.faction,
+        this.buildings,
+        (a, c) => !this.isHostile(a, c),
+        jammedBuildingIds
+      )
+        ? 1.22
+        : 1;
+      const ewPenalty = jammed ? 0.65 : 1;
+      const reloadRate = radarBoost * ewPenalty;
+
+      if (bSpec.weapons && bSpec.weapons.length > 0) {
+        if (!b.weaponReloadTimers || b.weaponReloadTimers.length !== bSpec.weapons.length) {
+          b.weaponReloadTimers = bSpec.weapons.map(() => 0);
+        }
+        for (let wi = 0; wi < bSpec.weapons.length; wi++) {
+          if (b.weaponReloadTimers[wi] > 0) {
+            b.weaponReloadTimers[wi] = Math.max(0, b.weaponReloadTimers[wi] - dt * reloadRate);
+          }
+        }
+        for (let wi = 0; wi < bSpec.weapons.length; wi++) {
+          if (b.weaponReloadTimers[wi] > 0) continue;
+          const w = bSpec.weapons[wi];
+          const wRange = jammed ? w.range * 0.78 : w.range;
+          const target = this.findNearestEnemyUnit(
+            b.x,
+            b.y,
+            b.faction,
+            wRange,
+            w.targetDomain,
+            w.arcing,
+            w.targetAltitudes,
+            b.id
+          );
+          if (target) {
+            b.turretAngle = Math.atan2(target.y - b.y, target.x - b.x);
+            b.weaponReloadTimers[wi] = w.reloadTime;
+            b.recoil = 1;
+            const bSpread = isHomingProjectileKind(w.projectileKind) ? 0 : 12;
+            const sx = target.x + (Math.random() - 0.5) * bSpread * 2;
+            const sy = target.y + (Math.random() - 0.5) * bSpread * 2;
             this.fireProjectile(
               b.id,
               b.faction,
               b.x + Math.cos(b.turretAngle) * 14,
               b.y + Math.sin(b.turretAngle) * 14,
-              target.x,
-              target.y,
+              sx,
+              sy,
               target.id,
+              w.damage,
+              w.damageType,
+              w.targetDomain,
+              w.splashRadius,
+              w.arcing,
+              !!w.ignoresCover,
+              this.projectileColor(w.damageType),
+              w.projectileSpeed,
+              {
+                targetAltitudes: w.targetAltitudes,
+                altitudeDamageMult: w.altitudeDamageMult,
+                fortificationDamageMult: w.fortificationDamageMult,
+                projectileKind: w.projectileKind,
+                isInterceptableMissile: w.isInterceptableMissile,
+                isHoming: isHomingProjectileKind(w.projectileKind),
+              }
+            );
+            if (!this.silentCombat) {
+              soundEngine.playShot(w.damageType === 'aa' ? 'aa' : 'light');
+            }
+          }
+        }
+      } else if (bSpec.attackDamage > 0 && bSpec.attackType && bSpec.targetDomain) {
+        if (b.reloadTimer > 0) b.reloadTimer = Math.max(0, b.reloadTimer - dt * reloadRate);
+        const effRange = jammed && b.type === 'sam_turret' ? bSpec.attackRange * 0.78 : bSpec.attackRange;
+        let aimTargetPos: Vec2 | null = null;
+        let aimTargetId: string | null = null;
+
+        const target = this.findNearestEnemyUnit(
+          b.x,
+          b.y,
+          b.faction,
+          effRange,
+          bSpec.targetDomain,
+          Boolean(bSpec.arcing) || bSpec.targetDomain === 'air',
+          bSpec.targetAltitudes,
+          b.id
+        );
+        if (target) {
+          aimTargetPos = { x: target.x, y: target.y };
+          aimTargetId = target.id;
+        } else if (b.type === 'artillery_pos') {
+          const proxyShot = findProxyTargetForArtillery(
+            { x: b.x, y: b.y },
+            b.faction,
+            effRange,
+            this.proxyZones,
+            this.units,
+            this.buildings,
+            this.hqs,
+            (a, c) => !this.isHostile(a, c),
+            (a, c) => this.isHostile(a, c),
+            this.activeRevealSources
+          );
+          if (proxyShot) {
+            aimTargetPos = proxyShot.targetPos;
+            aimTargetId = proxyShot.targetEntityId;
+          }
+        }
+
+        if (aimTargetPos) {
+          b.turretAngle = Math.atan2(aimTargetPos.y - b.y, aimTargetPos.x - b.x);
+          if (b.reloadTimer <= 0) {
+            b.reloadTimer = bSpec.attackReload;
+            b.recoil = 1;
+            const projSpeed =
+              b.type === 'artillery_pos' ? 350 : b.type === 'at_turret' ? 760 : 640;
+            const pKind: ProjectileKind =
+              b.type === 'artillery_pos'
+                ? 'shell'
+                : b.type === 'at_turret'
+                  ? 'ap_shell'
+                  : b.type === 'sam_turret'
+                    ? 'aa_missile'
+                    : 'bullet';
+            const bHoming = isHomingProjectileKind(pKind);
+            const bSpread = bHoming ? 0 : b.type === 'artillery_pos' ? 24 : b.type === 'at_turret' ? 8 : 13;
+            const bx = aimTargetPos.x + (Math.random() - 0.5) * bSpread * 2;
+            const by = aimTargetPos.y + (Math.random() - 0.5) * bSpread * 2;
+            this.fireProjectile(
+              b.id,
+              b.faction,
+              b.x + Math.cos(b.turretAngle) * 14,
+              b.y + Math.sin(b.turretAngle) * 14,
+              bx,
+              by,
+              aimTargetId,
               bSpec.attackDamage,
               bSpec.attackType,
               bSpec.targetDomain,
-              b.type === 'aa_turret' ? 14 : 0,
-              b.type === 'aa_turret',
-              false,
-              b.type === 'aa_turret' ? '#06B6D4' : '#F59E0B',
-              640
+              b.type === 'artillery_pos' ? 42 : b.type === 'sam_turret' ? 14 : 0,
+              Boolean(bSpec.arcing),
+              b.type === 'artillery_pos',
+              this.projectileColor(bSpec.attackType),
+              projSpeed,
+              {
+                targetAltitudes: bSpec.targetAltitudes,
+                projectileKind: pKind,
+                isHoming: bHoming,
+              }
             );
-            if (!this.silentCombat) soundEngine.playShot(b.type === 'aa_turret' ? 'aa' : 'light');
+            if (!this.silentCombat) {
+              soundEngine.playShot(
+                bSpec.attackType === 'aa'
+                  ? 'aa'
+                  : bSpec.attackDamage >= 45
+                    ? 'cannon'
+                    : 'light'
+              );
+            }
           }
         }
       }
+    }
+
+    // PRO missile defense interception
+    const proIntercepts = stepProStations(
+      this.buildings,
+      this.projectiles,
+      dt,
+      (a, b) => this.isHostile(a, b),
+      jammedBuildingIds
+    );
+    for (const { station, intercepted: proj } of proIntercepts) {
+      this.spawnBurst(proj.x, proj.y, '#38BDF8', 7, 'spark');
+      this.spawnRing(proj.x, proj.y, '#38BDF8', 22);
+      this.spawnRing(station.x, station.y, '#38BDF8', station.radius * 1.6);
+      if (!this.silentCombat) soundEngine.playProIntercept();
     }
   }
 
@@ -5382,17 +6576,51 @@ export class GameEngine {
 
     for (const u of this.units) {
       u.inCover = false;
+      u.coverKind = null;
+      u.coverBonus = 0;
       u.onPlateau = false;
+      u.inShallows = false;
+      u.inForest = false;
       u.repairedByDepot = false;
       if (u.hp > 0) {
         unitById.set(u.id, u);
       }
     }
 
+    const reloadBoostMap = computeReloadAuraMap(this.units);
+    tickSupportAuras(this.units, this.buildings, this.hqs, dt, (x, y, c) =>
+      this.spawnBurst(x, y, c, 1, 'heal')
+    );
+
     for (const u of this.units) {
       if (u.hp <= 0) continue;
       if (u.hitFlash > 0) u.hitFlash = Math.max(0, u.hitFlash - dt);
-      if (u.reloadTimer > 0) u.reloadTimer -= dt;
+
+      const spec = UNIT_SPECS[u.specId];
+      const domain = getNavDomainForSpec(u.specId);
+
+      const ewJammed = isPositionEwJammed(
+        u.x,
+        u.y,
+        u.faction,
+        this.ewJamFields,
+        (a, b) => this.isHostile(a, b)
+      );
+      u.ewJammed = ewJammed;
+      const radarBoost = isPointBoostedByFriendlyRadar(
+        u.x,
+        u.y,
+        u.faction,
+        this.buildings,
+        (a, b) => !this.isHostile(a, b)
+      )
+        ? 1.22
+        : 1;
+      const ewPenalty = ewJammed ? getEwCombatPenalty(true).reloadMult : 1;
+      const combinedReloadRate = (reloadBoostMap.get(u.id) ?? 1) * radarBoost * ewPenalty;
+
+      decayUnitTimers(u, spec, dt, combinedReloadRate);
+
       if ((u.navRecalcCooldown ?? 0) > 0) {
         u.navRecalcCooldown = Math.max(0, (u.navRecalcCooldown ?? 0) - dt);
       }
@@ -5405,8 +6633,54 @@ export class GameEngine {
         }
       }
 
-      const spec = UNIT_SPECS[u.specId];
-      const domain = getNavDomainForSpec(u.specId);
+      if (spec.requiresDeploy) {
+        const ds = u.deployState ?? 'packed';
+        if (ds === 'deploying' || ds === 'packing') {
+          u.deployTimer = Math.max(0, (u.deployTimer ?? 0) - dt);
+          if ((u.deployTimer ?? 0) <= 0) {
+            u.deployState = ds === 'deploying' ? 'deployed' : 'packed';
+            u.deployTimer = 0;
+          }
+        }
+      }
+
+      if (u.salvoQueue && u.salvoQueue.length > 0) {
+        const weapons = getUnitWeapons(spec);
+        for (let sq = u.salvoQueue.length - 1; sq >= 0; sq--) {
+          const task = u.salvoQueue[sq];
+          task.timer -= dt;
+          if (task.timer <= 0 && task.remaining > 0) {
+            const w = weapons[task.weaponIndex] ?? weapons[0];
+            let tx = task.targetX;
+            let ty = task.targetY;
+            let tvx = 0;
+            let tvy = 0;
+            if (task.targetEntityId && w.projectileKind !== 'bomb') {
+              const tu = unitById.get(task.targetEntityId);
+              if (tu && tu.hp > 0 && !tu.boardedInId) {
+                tx = tu.x;
+                ty = tu.y;
+                tvx = tu.vx;
+                tvy = tu.vy;
+              }
+            }
+            const shotIndex = task.shotIndex ?? 1;
+            this.fireWeaponShotAt(u, spec, w, tx, ty, task.targetEntityId, {
+              shotIndex,
+              salvoTotal: task.salvoTotal ?? w.burstCount ?? 1,
+              salvoHeading: task.salvoHeading ?? u.angle,
+              targetVx: tvx,
+              targetVy: tvy,
+            });
+            task.shotIndex = shotIndex + 1;
+            task.remaining -= 1;
+            task.timer = task.interval;
+          }
+          if (task.remaining <= 0) {
+            u.salvoQueue.splice(sq, 1);
+          }
+        }
+      }
 
       if (u.boardedInId) {
         const hostBld = bldById.get(u.boardedInId);
@@ -5414,6 +6688,8 @@ export class GameEngine {
           u.x = hostBld.x;
           u.y = hostBld.y;
           u.inCover = true;
+          u.coverKind = 'bunker';
+          u.coverBonus = BUILDING_SPECS[hostBld.type]?.coverBonus ?? 0.65;
           this.tryGarrisonFire(u, hostBld);
           continue;
         }
@@ -5431,37 +6707,26 @@ export class GameEngine {
         u.anchorAngle = u.angle;
       }
 
-      let speedMult = 1.0;
-      for (const obs of this.map.obstacles) {
-        const odx = u.x - obs.x;
-        const ody = u.y - obs.y;
-        if (odx * odx + ody * ody <= obs.radius * obs.radius) {
-          if (obs.type === 'plateau' && spec.category !== 'air') {
-            u.onPlateau = true;
-          } else if (obs.type === 'tree' && spec.category === 'infantry') {
-            u.inCover = true;
-          } else if (obs.type === 'rough' && spec.category !== 'air') {
-            speedMult *= spec.subType === 'car' ? 0.55 : 0.72;
-          } else if (obs.type === 'rock' && spec.category === 'infantry') {
-            u.inCover = true;
-            speedMult *= 0.85;
-          }
-        }
-      }
+      const terrainState = evaluateUnitTerrainState(
+        u,
+        spec,
+        this.map,
+        this.buildings,
+        this.scorchMarks
+      );
+      u.inCover = terrainState.inCover;
+      u.coverKind = terrainState.coverKind;
+      u.coverBonus = terrainState.coverBonus;
+      u.onPlateau = terrainState.onPlateau;
+      u.inShallows = terrainState.inShallows;
+      u.inForest = terrainState.inForest;
+      const speedMult = terrainState.speedMult;
 
       for (const b of this.buildings) {
         if (b.hp <= 0) continue;
         const bdx = u.x - b.x;
         const bdy = u.y - b.y;
         const bDistSq = bdx * bdx + bdy * bdy;
-        if (
-          b.type === 'sandbags' &&
-          spec.category === 'infantry' &&
-          (b.isRuin || b.faction === u.faction)
-        ) {
-          const r = b.radius + 22;
-          if (bDistSq <= r * r) u.inCover = true;
-        }
         if (
           !b.isRuin &&
           b.faction === u.faction &&
@@ -5475,7 +6740,7 @@ export class GameEngine {
 
       const { coverBonus, rangeBonus } = getBuildingCoverForUnit(u, this.buildings);
       void coverBonus;
-      const effectiveRange = spec.range * (1 + rangeBonus + (u.onPlateau ? 0.2 : 0));
+      const effectiveRange = getUnitMaxEffectiveRange(spec, rangeBonus, u.onPlateau);
 
       let moveGoal: Vec2 | null = null;
       let stopDistance = 6;
@@ -5489,8 +6754,7 @@ export class GameEngine {
         } else {
           u.targetPos = { x: trans.x, y: trans.y };
           const tSpec = UNIT_SPECS[trans.specId];
-          const cap = tSpec.transportCapacity ?? 0;
-          if (trans.passengers.length >= cap) {
+          if (!canUnitBoardTransport(u, trans, this.units)) {
             this.finishUnitOrder(u);
           } else if (distance(u.x, u.y, trans.x, trans.y) <= tSpec.radius + spec.radius + 16) {
             u.boardedInId = trans.id;
@@ -5508,7 +6772,7 @@ export class GameEngine {
         }
       } else if (u.order === 'garrison_building' && u.targetEntityId) {
         const bld = bldById.get(u.targetEntityId);
-        if (!bld || bld.isRuin) {
+        if (!bld || bld.isRuin || bld.underConstruction) {
           this.finishUnitOrder(u);
         } else {
           u.targetPos = { x: bld.x, y: bld.y };
@@ -5531,7 +6795,7 @@ export class GameEngine {
         }
       } else if (u.order === 'dock_depot' && u.targetEntityId) {
         const bld = bldById.get(u.targetEntityId);
-        if (!bld || bld.isRuin || u.hp >= u.maxHp) this.finishUnitOrder(u);
+        if (!bld || bld.isRuin || bld.underConstruction || u.hp >= u.maxHp) this.finishUnitOrder(u);
         else {
           u.targetPos = { x: bld.x, y: bld.y };
           moveGoal = { x: bld.x, y: bld.y };
@@ -5560,8 +6824,10 @@ export class GameEngine {
           const d = distance(u.x, u.y, bld.x, bld.y);
           if (d <= spec.range * 0.75) {
             u.angle = Math.atan2(bld.y - u.y, bld.x - u.x);
-            bld.hp = Math.min(bld.maxHp, bld.hp + 20 * dt);
-            if (Math.random() < 0.14) this.spawnBurst(bld.x, bld.y, '#10B981', 1, 'heal');
+            if (!bld.underConstruction) {
+              bld.hp = Math.min(bld.maxHp, bld.hp + 20 * dt);
+              if (Math.random() < 0.14) this.spawnBurst(bld.x, bld.y, '#10B981', 1, 'heal');
+            }
           } else {
             moveGoal = { x: bld.x, y: bld.y };
             stopDistance = spec.range * 0.6;
@@ -5582,14 +6848,28 @@ export class GameEngine {
         }
       } else if (u.order === 'attack_unit' && u.targetEntityId) {
         const target = unitById.get(u.targetEntityId);
-        if (!target || target.boardedInId || !this.isHostile(u.faction, target.faction)) {
+        if (
+          !target ||
+          target.boardedInId ||
+          !this.isHostile(u.faction, target.faction) ||
+          this.isUnitStealthedFromFaction(target, u.faction) ||
+          !canUnitTargetSpec(spec, UNIT_SPECS[target.specId])
+        ) {
           this.finishUnitOrder(u);
         } else {
           u.targetPos = { x: target.x, y: target.y };
-          const d = distance(u.x, u.y, target.x, target.y);
-          const blocked =
-            spec.category !== 'air' &&
-            isLineBlockedByObstacle(u.x, u.y, target.x, target.y, this.map.obstacles, spec.arcing);
+          const tSpec = UNIT_SPECS[target.specId];
+          const d = distance(u.x, u.y, target.x, target.y) - tSpec.radius;
+          const blocked = isDirectFireBlocked(
+            u.x,
+            u.y,
+            target.x,
+            target.y,
+            this.map.obstacles,
+            this.buildings,
+            spec.arcing,
+            { isTargetAir: tSpec.category === 'air', isShooterAir: spec.category === 'air' }
+          );
           if (d > effectiveRange || blocked) {
             moveGoal = { x: target.x, y: target.y };
             stopDistance = blocked ? 12 : effectiveRange * 0.85;
@@ -5601,14 +6881,21 @@ export class GameEngine {
         }
       } else if (u.order === 'attack_building' && u.targetEntityId) {
         const bld = bldById.get(u.targetEntityId);
-        if (!bld || (!bld.isRuin && !this.isHostile(u.faction, bld.faction))) {
+        if (!bld || (!bld.isRuin && !this.isHostile(u.faction, bld.faction)) || spec.targetDomain === 'air') {
           this.finishUnitOrder(u);
         } else {
           u.targetPos = { x: bld.x, y: bld.y };
           const d = distance(u.x, u.y, bld.x, bld.y) - bld.radius;
-          const blocked =
-            spec.category !== 'air' &&
-            isLineBlockedByObstacle(u.x, u.y, bld.x, bld.y, this.map.obstacles, spec.arcing);
+          const blocked = isDirectFireBlocked(
+            u.x,
+            u.y,
+            bld.x,
+            bld.y,
+            this.map.obstacles,
+            this.buildings,
+            spec.arcing,
+            { targetBuildingId: bld.id, isShooterAir: spec.category === 'air' }
+          );
           if (d > effectiveRange || blocked) {
             moveGoal = { x: bld.x, y: bld.y };
             stopDistance = blocked ? 12 : effectiveRange * 0.85;
@@ -5626,7 +6913,6 @@ export class GameEngine {
         );
         if (enemyInRange) {
           this.fireAtUnit(u, enemyInRange);
-          u.angle = Math.atan2(enemyInRange.y - u.y, enemyInRange.x - u.x);
         } else {
           const enemyBldInRange =
             spec.targetDomain !== 'air'
@@ -5636,8 +6922,16 @@ export class GameEngine {
                     this.isHostile(u.faction, b.faction) &&
                     b.hp > 0 &&
                     distance(u.x, u.y, b.x, b.y) - b.radius <= effectiveRange &&
-                    (spec.category === 'air' ||
-                      !isLineBlockedByObstacle(u.x, u.y, b.x, b.y, this.map.obstacles, spec.arcing))
+                    !isDirectFireBlocked(
+                      u.x,
+                      u.y,
+                      b.x,
+                      b.y,
+                      this.map.obstacles,
+                      this.buildings,
+                      spec.arcing,
+                      { targetBuildingId: b.id, isShooterAir: spec.category === 'air' }
+                    )
                 )
               : undefined;
           const enemyHqInRange =
@@ -5647,8 +6941,16 @@ export class GameEngine {
                     this.isHostile(u.faction, h.faction) &&
                     !h.destroyed &&
                     distance(u.x, u.y, h.x, h.y) - h.radius <= effectiveRange &&
-                    (spec.category === 'air' ||
-                      !isLineBlockedByObstacle(u.x, u.y, h.x, h.y, this.map.obstacles, spec.arcing))
+                    !isDirectFireBlocked(
+                      u.x,
+                      u.y,
+                      h.x,
+                      h.y,
+                      this.map.obstacles,
+                      this.buildings,
+                      spec.arcing,
+                      { isShooterAir: spec.category === 'air' }
+                    )
                 )
               : undefined;
 
@@ -5657,35 +6959,54 @@ export class GameEngine {
           } else if (enemyHqInRange) {
             this.fireAtHq(u, enemyHqInRange);
           } else {
-            const interceptEnemy =
-              getUnitStance(u) === 'hold'
-                ? null
-                : this.findBestEnemyUnit(
-                    u,
-                    effectiveRange + 90,
-                    spec.category === 'air' || spec.arcing
-                  );
-            if (interceptEnemy) {
-              moveGoal = { x: interceptEnemy.x, y: interceptEnemy.y };
-              stopDistance = effectiveRange * 0.85;
-            } else if (u.targetPos) {
-              moveGoal = u.targetPos;
-              stopDistance = 16;
-            } else if (u.targetEntityId) {
-              const targetHq = this.hqs.find(
-                (h) =>
-                  h.id === u.targetEntityId && !h.destroyed && this.isHostile(u.faction, h.faction)
-              );
-              if (targetHq) {
-                u.order = 'attack_hq';
-                u.targetPos = { x: targetHq.x, y: targetHq.y };
-                moveGoal = { x: targetHq.x, y: targetHq.y };
-                stopDistance = effectiveRange * 0.82;
+            const proxyShot =
+              spec.proxyBoosted && (!spec.requiresDeploy || u.deployState === 'deployed')
+                ? findProxyTargetForArtillery(
+                    { x: u.x, y: u.y },
+                    u.faction,
+                    effectiveRange,
+                    this.proxyZones,
+                    this.units,
+                    this.buildings,
+                    this.hqs,
+                    (a, b) => !this.isHostile(a, b),
+                    (a, b) => this.isHostile(a, b),
+                    this.activeRevealSources
+                  )
+                : null;
+            if (proxyShot) {
+              this.fireAtProxyTarget(u, spec, proxyShot.targetPos, proxyShot.targetEntityId);
+            } else {
+              const interceptEnemy =
+                getUnitStance(u) === 'hold'
+                  ? null
+                  : this.findBestEnemyUnit(
+                      u,
+                      effectiveRange + 90,
+                      spec.category === 'air' || spec.arcing
+                    );
+              if (interceptEnemy) {
+                moveGoal = { x: interceptEnemy.x, y: interceptEnemy.y };
+                stopDistance = effectiveRange * 0.85;
+              } else if (u.targetPos) {
+                moveGoal = u.targetPos;
+                stopDistance = 16;
+              } else if (u.targetEntityId) {
+                const targetHq = this.hqs.find(
+                  (h) =>
+                    h.id === u.targetEntityId && !h.destroyed && this.isHostile(u.faction, h.faction)
+                );
+                if (targetHq) {
+                  u.order = 'attack_hq';
+                  u.targetPos = { x: targetHq.x, y: targetHq.y };
+                  moveGoal = { x: targetHq.x, y: targetHq.y };
+                  stopDistance = effectiveRange * 0.82;
+                } else {
+                  this.finishUnitOrder(u);
+                }
               } else {
                 this.finishUnitOrder(u);
               }
-            } else {
-              this.finishUnitOrder(u);
             }
           }
         }
@@ -5715,18 +7036,17 @@ export class GameEngine {
               distance(u.x, u.y, blockingEnemy.x, blockingEnemy.y) < effectiveRange * 0.8)
           ) {
             this.fireAtUnit(u, blockingEnemy);
-            u.angle = Math.atan2(blockingEnemy.y - u.y, blockingEnemy.x - u.x);
           } else {
-            const blockedHq =
-              spec.category !== 'air' &&
-              isLineBlockedByObstacle(
-                u.x,
-                u.y,
-                targetHq.x,
-                targetHq.y,
-                this.map.obstacles,
-                spec.arcing
-              );
+            const blockedHq = isDirectFireBlocked(
+              u.x,
+              u.y,
+              targetHq.x,
+              targetHq.y,
+              this.map.obstacles,
+              this.buildings,
+              spec.arcing,
+              { isShooterAir: spec.category === 'air' }
+            );
             if (d > effectiveRange || blockedHq) {
               const blockingBld =
                 spec.targetDomain !== 'air'
@@ -5736,15 +7056,16 @@ export class GameEngine {
                         this.isHostile(u.faction, b.faction) &&
                         b.hp > 0 &&
                         distance(u.x, u.y, b.x, b.y) - b.radius <= effectiveRange &&
-                        (spec.category === 'air' ||
-                          !isLineBlockedByObstacle(
-                            u.x,
-                            u.y,
-                            b.x,
-                            b.y,
-                            this.map.obstacles,
-                            spec.arcing
-                          ))
+                        !isDirectFireBlocked(
+                          u.x,
+                          u.y,
+                          b.x,
+                          b.y,
+                          this.map.obstacles,
+                          this.buildings,
+                          spec.arcing,
+                          { targetBuildingId: b.id, isShooterAir: spec.category === 'air' }
+                        )
                     )
                   : undefined;
               if (blockingBld) {
@@ -5772,7 +7093,6 @@ export class GameEngine {
           );
           if (enemyInRange) {
             this.fireAtUnit(u, enemyInRange);
-            u.angle = Math.atan2(enemyInRange.y - u.y, enemyInRange.x - u.x);
             if (u.alertEntityId !== enemyInRange.id || (u.alertTimer ?? 0) <= 0.8) {
               propagateThreatAlert(
                 u,
@@ -5792,8 +7112,16 @@ export class GameEngine {
                       this.isHostile(u.faction, b.faction) &&
                       b.hp > 0 &&
                       distance(u.x, u.y, b.x, b.y) - b.radius <= effectiveRange &&
-                      (spec.category === 'air' ||
-                        !isLineBlockedByObstacle(u.x, u.y, b.x, b.y, this.map.obstacles, spec.arcing))
+                      !isDirectFireBlocked(
+                        u.x,
+                        u.y,
+                        b.x,
+                        b.y,
+                        this.map.obstacles,
+                        this.buildings,
+                        spec.arcing,
+                        { targetBuildingId: b.id, isShooterAir: spec.category === 'air' }
+                      )
                   )
                 : undefined;
             const enemyHqInRange =
@@ -5803,8 +7131,16 @@ export class GameEngine {
                       this.isHostile(u.faction, h.faction) &&
                       !h.destroyed &&
                       distance(u.x, u.y, h.x, h.y) - h.radius <= effectiveRange &&
-                      (spec.category === 'air' ||
-                        !isLineBlockedByObstacle(u.x, u.y, h.x, h.y, this.map.obstacles, spec.arcing))
+                      !isDirectFireBlocked(
+                        u.x,
+                        u.y,
+                        h.x,
+                        h.y,
+                        this.map.obstacles,
+                        this.buildings,
+                        spec.arcing,
+                        { isShooterAir: spec.category === 'air' }
+                      )
                   )
                 : undefined;
             if (enemyBldInRange) {
@@ -5829,7 +7165,9 @@ export class GameEngine {
                   const threat = this.resolveUnitThreatTarget(u, unitById, bldById);
                   if (
                     threat &&
-                    canTargetDomain(spec.targetDomain, threat.armorClass) &&
+                    getUnitWeapons(spec).some((w) =>
+                      canTargetDomain(w.targetDomain, Boolean(threat.isAir), w.targetAltitudes, threat.skyAltitude)
+                    ) &&
                     distanceToPatrolRoute(threat.x, threat.y, route) <=
                       maxRouteLeash + (u.alertSourceKind === 'damage' ? 140 : 0)
                   ) {
@@ -5870,9 +7208,10 @@ export class GameEngine {
         }
       }
 
-      // Opportunistic auto-acquire when idle or moving (respects teams & never targets allies)
+      // Opportunistic auto-acquire when idle or moving (respects teams, stealth, altitudes & multi-weapon)
       let firedOpportunistic = false;
-      if (u.order === 'idle' || (u.order === 'move' && u.reloadTimer <= 0)) {
+      const anyWeaponReady = (u.weaponReloadTimers ?? [u.reloadTimer]).some((t) => t <= 0);
+      if (u.order === 'idle' || (u.order === 'move' && anyWeaponReady)) {
         const oppTarget = this.findBestEnemyUnit(
           u,
           effectiveRange,
@@ -5882,7 +7221,6 @@ export class GameEngine {
           this.fireAtUnit(u, oppTarget);
           firedOpportunistic = true;
           if (u.order === 'idle') {
-            u.angle = Math.atan2(oppTarget.y - u.y, oppTarget.x - u.x);
             if (u.alertEntityId !== oppTarget.id || (u.alertTimer ?? 0) <= 0.8) {
               propagateThreatAlert(
                 u,
@@ -5901,8 +7239,16 @@ export class GameEngine {
               this.isHostile(u.faction, b.faction) &&
               b.hp > 0 &&
               distance(u.x, u.y, b.x, b.y) - b.radius <= effectiveRange &&
-              (spec.category === 'air' ||
-                !isLineBlockedByObstacle(u.x, u.y, b.x, b.y, this.map.obstacles, spec.arcing))
+              !isDirectFireBlocked(
+                u.x,
+                u.y,
+                b.x,
+                b.y,
+                this.map.obstacles,
+                this.buildings,
+                spec.arcing,
+                { targetBuildingId: b.id, isShooterAir: spec.category === 'air' }
+              )
           );
           if (oppBld) {
             this.fireAtBuilding(u, oppBld);
@@ -5913,12 +7259,44 @@ export class GameEngine {
                 this.isHostile(u.faction, h.faction) &&
                 !h.destroyed &&
                 distance(u.x, u.y, h.x, h.y) - h.radius <= effectiveRange &&
-                (spec.category === 'air' ||
-                  !isLineBlockedByObstacle(u.x, u.y, h.x, h.y, this.map.obstacles, spec.arcing))
+                !isDirectFireBlocked(
+                  u.x,
+                  u.y,
+                  h.x,
+                  h.y,
+                  this.map.obstacles,
+                  this.buildings,
+                  spec.arcing,
+                  { isShooterAir: spec.category === 'air' }
+                )
             );
             if (enemyHq) {
               this.fireAtHq(u, enemyHq);
               firedOpportunistic = true;
+            } else if (u.order === 'idle' && spec.proxyBoosted) {
+              const proxyShot = findProxyTargetForArtillery(
+                { x: u.x, y: u.y },
+                u.faction,
+                effectiveRange,
+                this.proxyZones,
+                this.units,
+                this.buildings,
+                this.hqs,
+                (a, b) => !this.isHostile(a, b),
+                (a, b) => this.isHostile(a, b),
+                this.activeRevealSources
+              );
+              if (proxyShot) {
+                if (spec.requiresDeploy && (u.deployState ?? 'packed') !== 'deployed') {
+                  if ((u.deployState ?? 'packed') === 'packed') {
+                    u.deployState = 'deploying';
+                    u.deployTimer = spec.deployDuration ?? 1.8;
+                  }
+                } else {
+                  this.fireAtProxyTarget(u, spec, proxyShot.targetPos, proxyShot.targetEntityId);
+                  firedOpportunistic = true;
+                }
+              }
             }
           }
         }
@@ -5937,6 +7315,7 @@ export class GameEngine {
               spec.category === 'air' || spec.arcing
             );
             if (spotted) {
+              const sSpec = UNIT_SPECS[spotted.specId];
               propagateThreatAlert(
                 u,
                 this.units,
@@ -5949,8 +7328,10 @@ export class GameEngine {
                 entityId: spotted.id,
                 x: spotted.x,
                 y: spotted.y,
-                armorClass: UNIT_SPECS[spotted.specId].armorClass,
-                radius: UNIT_SPECS[spotted.specId].radius,
+                armorClass: sSpec.armorClass,
+                isAir: sSpec.category === 'air',
+                skyAltitude: sSpec.skyAltitude,
+                radius: sSpec.radius,
               };
             }
           }
@@ -5958,16 +7339,16 @@ export class GameEngine {
           if (threat) {
             const decision = shouldIdleUnitRespondToThreat(u, effectiveRange, threat);
             if (decision.respond) {
-              const blocked =
-                spec.category !== 'air' &&
-                isLineBlockedByObstacle(
-                  u.x,
-                  u.y,
-                  threat.x,
-                  threat.y,
-                  this.map.obstacles,
-                  spec.arcing
-                );
+              const blocked = isDirectFireBlocked(
+                u.x,
+                u.y,
+                threat.x,
+                threat.y,
+                this.map.obstacles,
+                this.buildings,
+                spec.arcing,
+                { isTargetAir: Boolean(threat.isAir), isShooterAir: spec.category === 'air' }
+              );
               moveGoal = { x: threat.x, y: threat.y };
               stopDistance = blocked ? 12 : decision.stopDistance;
               u.anchorStuckTime = 0;
@@ -5982,6 +7363,22 @@ export class GameEngine {
               }
             }
           }
+        }
+      }
+
+      // Howitzer deploy/pack movement guard: pack automatically before moving, pause while unfolding/folding
+      if (spec.requiresDeploy) {
+        const ds = u.deployState ?? 'packed';
+        if (moveGoal) {
+          if (ds === 'deployed' || ds === 'deploying') {
+            u.deployState = 'packing';
+            u.deployTimer = 0.9;
+            moveGoal = null;
+          } else if (ds === 'packing') {
+            moveGoal = null;
+          }
+        } else if (ds === 'deployed' && !firedOpportunistic && u.order === 'idle') {
+          // Stay deployed when holding position
         }
       }
 
@@ -6031,10 +7428,7 @@ export class GameEngine {
 
         if (domain !== null) {
           for (const obs of this.map.obstacles) {
-            const isBlocker =
-              obs.type === 'boulder' ||
-              (spec.category === 'vehicle' && (obs.type === 'tree' || obs.type === 'rock'));
-            if (!isBlocker) continue;
+            if (obs.type !== 'boulder') continue;
             const ox = u.x - obs.x;
             const oy = u.y - obs.y;
             const avoidR = obs.radius + spec.radius + 6;
@@ -6138,11 +7532,61 @@ export class GameEngine {
 
         u.vx = dirX * spd;
         u.vy = dirY * spd;
-        if (!firedOpportunistic) {
+        if (!firedOpportunistic || spec.category === 'air') {
           u.angle = Math.atan2(dirY, dirX);
         }
+        const prevPhaseStep = Math.floor(u.walkPhase / 2.2);
+        const prevRippleStep = Math.floor(u.walkPhase / 1.45);
         u.walkPhase += spd * dt * 0.16;
+        if (
+          spec.category === 'vehicle' &&
+          spec.subType !== 'car' &&
+          Math.floor(u.walkPhase / 2.2) !== prevPhaseStep
+        ) {
+          pushTreadTrack(this.treadTracks, u.x, u.y, u.angle, spec.radius * 0.65);
+        }
+        if (
+          domain !== null &&
+          u.inShallows &&
+          spd > 4 &&
+          Math.floor(u.walkPhase / 1.45) !== prevRippleStep
+        ) {
+          pushWaterRipple(this.waterRipples, u.x, u.y, spec.radius);
+        }
       };
+
+      // Fixed-wing strafe & orbit flight envelope override
+      if (spec.category === 'air' && spec.airPassMode && spec.airPassMode !== 'hover') {
+        const orbitAnchor =
+          moveGoal ??
+          (u.order === 'idle' && spec.airPassMode === 'orbit' && u.anchorPos
+            ? u.anchorPos
+            : null);
+        if (orbitAnchor) {
+          const flightGoal = computeAircraftFlightGoal(
+            u,
+            spec,
+            orbitAnchor,
+            effectiveRange,
+            dt,
+            this.map.width,
+            this.map.height
+          );
+          if (flightGoal) {
+            const airSpd = spec.speed * speedMult;
+            if (u.order === 'move' && u.targetPos && spec.airPassMode === 'strafe') {
+              if (distance(u.x, u.y, u.targetPos.x, u.targetPos.y) <= 44) {
+                this.finishUnitOrder(u);
+              } else {
+                steerGroundOrAir(flightGoal.goal, airSpd, true);
+              }
+            } else {
+              steerGroundOrAir(flightGoal.goal, airSpd, true);
+            }
+            continue;
+          }
+        }
+      }
 
       // Movement execution
       if (moveGoal) {
@@ -6270,9 +7714,7 @@ export class GameEngine {
                   !isPointOnIsland(this.map, u.anchorPos.x, u.anchorPos.y) ||
                   this.map.obstacles.some(
                     (obs) =>
-                      (obs.type === 'boulder' ||
-                        (spec.category === 'vehicle' &&
-                          (obs.type === 'tree' || obs.type === 'rock'))) &&
+                      obs.type === 'boulder' &&
                       distance(u.anchorPos!.x, u.anchorPos!.y, obs.x, obs.y) <=
                         obs.radius + spec.radius
                   ) ||
@@ -6332,7 +7774,7 @@ export class GameEngine {
                   const projX = u.x + adx * tProj;
                   const projY = u.y + ady * tProj;
                   const perpDist = Math.hypot(other.x - projX, other.y - projY);
-                  if (perpDist < occSep * 0.85 && dOtherMe <= occSep + 3) {
+                  if (perpDist < occSep * 0.65 && dOtherMe <= occSep + 2) {
                     holdForStationary = true;
                     stuckCredit = dt;
                     break;
@@ -6378,10 +7820,7 @@ export class GameEngine {
 
       if (domain !== null) {
         for (const obs of this.map.obstacles) {
-          const isBlocker =
-            obs.type === 'boulder' ||
-            (spec.category === 'vehicle' && (obs.type === 'tree' || obs.type === 'rock'));
-          if (!isBlocker) continue;
+          if (obs.type !== 'boulder') continue;
           const ox = u.x - obs.x;
           const oy = u.y - obs.y;
           const minD = obs.radius + spec.radius;
@@ -6444,13 +7883,21 @@ export class GameEngine {
   ): ResolvedThreatTarget | null {
     if (!u.alertEntityId) return null;
     const enemyUnit = unitById.get(u.alertEntityId);
-    if (enemyUnit && enemyUnit.hp > 0 && !enemyUnit.boardedInId && this.isHostile(u.faction, enemyUnit.faction)) {
+    if (
+      enemyUnit &&
+      enemyUnit.hp > 0 &&
+      !enemyUnit.boardedInId &&
+      this.isHostile(u.faction, enemyUnit.faction) &&
+      !this.isUnitStealthedFromFaction(enemyUnit, u.faction)
+    ) {
       const eSpec = UNIT_SPECS[enemyUnit.specId];
       return {
         entityId: enemyUnit.id,
         x: enemyUnit.x,
         y: enemyUnit.y,
         armorClass: eSpec.armorClass,
+        isAir: eSpec.category === 'air',
+        skyAltitude: eSpec.skyAltitude,
         radius: eSpec.radius,
       };
     }
@@ -6461,6 +7908,7 @@ export class GameEngine {
         x: enemyBld.x,
         y: enemyBld.y,
         armorClass: BUILDING_SPECS[enemyBld.type].armorClass,
+        isAir: false,
         radius: enemyBld.radius,
       };
     }
@@ -6472,7 +7920,8 @@ export class GameEngine {
         entityId: enemyHq.id,
         x: enemyHq.x,
         y: enemyHq.y,
-        armorClass: 'heavy',
+        armorClass: 'fortification',
+        isAir: false,
         radius: enemyHq.radius,
       };
     }
@@ -6498,17 +7947,21 @@ export class GameEngine {
   }
 
   private tryGarrisonFire(u: Unit, bld: Building) {
-    if (u.reloadTimer > 0) return;
+    if (bld.underConstruction) return;
     const spec = UNIT_SPECS[u.specId];
+    const timers = syncUnitWeaponTimers(u, spec);
+    if (!timers.some((t) => t <= 0)) return;
     const bSpec = BUILDING_SPECS[bld.type];
-    const range = spec.range * (1 + bSpec.rangeBonus);
+    const range = getUnitMaxEffectiveRange(spec, bSpec.rangeBonus, u.onPlateau);
     const target = this.findNearestEnemyUnit(
       bld.x,
       bld.y,
       u.faction,
       range,
       spec.targetDomain,
-      spec.arcing
+      spec.arcing,
+      spec.targetAltitudes,
+      bld.id
     );
     if (target) {
       this.fireAtUnit(u, target);
@@ -6520,7 +7973,7 @@ export class GameEngine {
           !b.isRuin &&
           this.isHostile(u.faction, b.faction) &&
           b.hp > 0 &&
-          distance(bld.x, bld.y, b.x, b.y) <= range
+          distance(bld.x, bld.y, b.x, b.y) - b.radius <= range
       );
       if (enemyBld) this.fireAtBuilding(u, enemyBld);
     }
@@ -6532,16 +7985,34 @@ export class GameEngine {
     ignoreObstacles: boolean
   ): Unit | null {
     const aSpec = UNIT_SPECS[attacker.specId];
+    const isShooterAir = aSpec.category === 'air';
     const maxRangeSq = maxRange * maxRange;
     const candidates: Unit[] = [];
     for (const other of this.units) {
       if (!this.isHostile(attacker.faction, other.faction) || other.hp <= 0 || other.boardedInId) continue;
+      if (this.isUnitStealthedFromFaction(other, attacker.faction)) continue;
       const oSpec = UNIT_SPECS[other.specId];
-      if (!canTargetDomain(aSpec.targetDomain, oSpec.armorClass)) continue;
+      if (!canUnitTargetSpec(aSpec, oSpec)) continue;
       const dx = attacker.x - other.x;
       const dy = attacker.y - other.y;
-      if (dx * dx + dy * dy <= maxRangeSq) {
-        if (!ignoreObstacles && isLineBlockedByObstacle(attacker.x, attacker.y, other.x, other.y, this.map.obstacles, false)) {
+      const effR = maxRange + oSpec.radius;
+      if (dx * dx + dy * dy <= effR * effR && dx * dx + dy * dy <= maxRangeSq + oSpec.radius * oSpec.radius + maxRange * oSpec.radius * 2) {
+        if (
+          isDirectFireBlocked(
+            attacker.x,
+            attacker.y,
+            other.x,
+            other.y,
+            this.map.obstacles,
+            this.buildings,
+            ignoreObstacles,
+            {
+              shooterBuildingId: attacker.boardedInId,
+              isTargetAir: oSpec.category === 'air',
+              isShooterAir,
+            }
+          )
+        ) {
           continue;
         }
         candidates.push(other);
@@ -6549,6 +8020,17 @@ export class GameEngine {
     }
     if (candidates.length === 0) return null;
     if (candidates.length === 1) return candidates[0];
+    if (aSpec.priorityAirTargets && aSpec.priorityAirTargets.length > 0) {
+      const airCands = candidates.filter((c) => UNIT_SPECS[c.specId].category === 'air');
+      if (airCands.length > 0) {
+        airCands.sort(
+          (a, b) =>
+            scoreAirTargetForSpec(aSpec, b) -
+            scoreAirTargetForSpec(aSpec, a)
+        );
+        return airCands[0];
+      }
+    }
     return pickBestCounterTarget(attacker, candidates);
   }
 
@@ -6558,19 +8040,28 @@ export class GameEngine {
     myFaction: FactionId,
     maxRange: number,
     domain: 'ground' | 'air' | 'both',
-    ignoreObstacles: boolean
+    ignoreObstacles: boolean,
+    allowedAltitudes?: SkyAltitude[],
+    shooterBuildingId?: string | null
   ): Unit | null {
     let best: Unit | null = null;
     let bestDistSq = maxRange * maxRange;
     for (const other of this.units) {
       if (!this.isHostile(myFaction, other.faction) || other.hp <= 0 || other.boardedInId) continue;
+      if (this.isUnitStealthedFromFaction(other, myFaction)) continue;
       const oSpec = UNIT_SPECS[other.specId];
-      if (!canTargetDomain(domain, oSpec.armorClass)) continue;
+      const isAir = oSpec.category === 'air';
+      if (!canTargetDomain(domain, isAir, allowedAltitudes, oSpec.skyAltitude)) continue;
       const dx = x - other.x;
       const dy = y - other.y;
       const dSq = dx * dx + dy * dy;
       if (dSq <= bestDistSq) {
-        if (!ignoreObstacles && isLineBlockedByObstacle(x, y, other.x, other.y, this.map.obstacles, false)) {
+        if (
+          isDirectFireBlocked(x, y, other.x, other.y, this.map.obstacles, this.buildings, ignoreObstacles, {
+            shooterBuildingId,
+            isTargetAir: isAir,
+          })
+        ) {
           continue;
         }
         best = other;
@@ -6595,95 +8086,270 @@ export class GameEngine {
     }
   }
 
-  private fireAtUnit(attacker: Unit, target: Unit) {
-    if (attacker.reloadTimer > 0) return;
-    const spec = UNIT_SPECS[attacker.specId];
-    if (!canTargetDomain(spec.targetDomain, UNIT_SPECS[target.specId].armorClass)) return;
+  private fireWeaponShotAt(
+    attacker: Unit,
+    spec: UnitSpec,
+    w: WeaponSpec,
+    targetX: number,
+    targetY: number,
+    targetEntityId: string | null,
+    shotMeta?: {
+      shotIndex?: number;
+      salvoTotal?: number;
+      salvoHeading?: number;
+      targetVx?: number;
+      targetVy?: number;
+    }
+  ) {
+    let targetVx = shotMeta?.targetVx ?? 0;
+    let targetVy = shotMeta?.targetVy ?? 0;
+    if (!shotMeta && targetEntityId) {
+      const tu = this.units.find((item) => item.id === targetEntityId);
+      if (tu) {
+        targetVx = tu.vx;
+        targetVy = tu.vy;
+      }
+    }
 
-    attacker.reloadTimer = spec.reloadTime;
-    attacker.angle = Math.atan2(target.y - attacker.y, target.x - attacker.x);
+    const ballistic = computeShotBallistics({
+      attackerSpec: spec,
+      attackerX: attacker.x,
+      attackerY: attacker.y,
+      attackerVx: attacker.vx,
+      attackerVy: attacker.vy,
+      attackerAngle: attacker.angle,
+      weapon: w,
+      rawTargetX: targetX,
+      rawTargetY: targetY,
+      targetVx,
+      targetVy,
+      shotIndex: shotMeta?.shotIndex,
+      salvoTotal: shotMeta?.salvoTotal ?? w.burstCount,
+      salvoHeading: shotMeta?.salvoHeading,
+      mapWidth: this.map.width,
+      mapHeight: this.map.height,
+    });
+
+    const shotX = ballistic.targetX;
+    const shotY = ballistic.targetY;
+    const aimAngle = Math.atan2(shotY - attacker.y, shotX - attacker.x);
+    attacker.turretAngle = aimAngle;
+    attacker.recoil = 1;
+    if (spec.category === 'infantry' || (!attacker.vx && !attacker.vy && spec.category !== 'air')) {
+      attacker.angle = aimAngle;
+    }
+    if (spec.isStealth) {
+      attacker.stealthRevealedTimer = 2.6;
+    }
+
+    const proxyBoost =
+      w.proxyBoosted &&
+      isPointInsideFriendlyProxyZone(
+        { x: shotX, y: shotY },
+        attacker.faction,
+        this.proxyZones,
+        (a, b) => !this.isHostile(a, b)
+      );
+    const splashRadius =
+      proxyBoost && w.splashRadius > 0 ? Math.round(w.splashRadius * 1.18) : w.splashRadius;
+    const muzzleDist = attacker.boardedInId ? 0 : spec.radius;
 
     this.fireProjectile(
       attacker.id,
       attacker.faction,
-      attacker.x + Math.cos(attacker.angle) * spec.radius,
-      attacker.y + Math.sin(attacker.angle) * spec.radius,
+      attacker.x + Math.cos(aimAngle) * muzzleDist,
+      attacker.y + Math.sin(aimAngle) * muzzleDist,
+      shotX,
+      shotY,
+      targetEntityId,
+      w.damage,
+      w.damageType,
+      w.targetDomain,
+      splashRadius,
+      w.arcing,
+      !!w.ignoresCover,
+      this.projectileColor(w.damageType),
+      w.projectileSpeed,
+      {
+        targetAltitudes: w.targetAltitudes,
+        altitudeDamageMult: w.altitudeDamageMult,
+        signalerDamageMult: w.signalerDamageMult,
+        fortificationDamageMult: w.fortificationDamageMult,
+        projectileKind: w.projectileKind,
+        isInterceptableMissile: w.isInterceptableMissile,
+        isHoming: ballistic.isHoming,
+        maxArcHeight: ballistic.maxArcHeight,
+      }
+    );
+
+    if (!this.silentCombat) {
+      if (w.projectileKind === 'bomb') {
+        soundEngine.playBombWhistle();
+      } else if ((w.burstCount ?? 1) >= 4 || w.projectileKind === 'rocket') {
+        soundEngine.playSalvo();
+      } else {
+        const soundKind =
+          w.damageType === 'aa'
+            ? 'aa'
+            : w.damageType === 'thermal'
+              ? 'flame'
+              : w.damage >= 35
+                ? 'cannon'
+                : 'light';
+        soundEngine.playShot(soundKind);
+      }
+    }
+  }
+
+  private triggerWeaponFire(
+    attacker: Unit,
+    spec: UnitSpec,
+    weaponIndex: number,
+    w: WeaponSpec,
+    targetX: number,
+    targetY: number,
+    targetEntityId: string | null
+  ) {
+    const timers = syncUnitWeaponTimers(attacker, spec);
+    timers[weaponIndex] = w.reloadTime;
+    attacker.reloadTimer = timers[0] ?? w.reloadTime;
+    const burst = w.burstCount ?? 1;
+    const salvoHeading = attacker.angle;
+    this.fireWeaponShotAt(attacker, spec, w, targetX, targetY, targetEntityId, {
+      shotIndex: 0,
+      salvoTotal: burst,
+      salvoHeading,
+    });
+
+    if (burst > 1) {
+      attacker.salvoQueue ??= [];
+      attacker.salvoQueue.push({
+        remaining: burst - 1,
+        timer: w.burstInterval ?? 0.14,
+        interval: w.burstInterval ?? 0.14,
+        weaponIndex,
+        targetX,
+        targetY,
+        targetEntityId,
+        shotIndex: 1,
+        salvoTotal: burst,
+        salvoHeading,
+      });
+    }
+  }
+
+  private fireAtProxyTarget(
+    attacker: Unit,
+    spec: UnitSpec,
+    targetPos: Vec2,
+    targetEntityId: string | null
+  ): boolean {
+    if (spec.requiresDeploy && attacker.deployState !== 'deployed') return false;
+    const { rangeBonus } = getBuildingCoverForUnit(attacker, this.buildings);
+    const weapons = getUnitWeapons(spec);
+    const timers = syncUnitWeaponTimers(attacker, spec);
+    const dist = distance(attacker.x, attacker.y, targetPos.x, targetPos.y);
+    for (let i = 0; i < weapons.length; i++) {
+      if ((timers[i] ?? 0) > 0) continue;
+      const w = weapons[i];
+      if (!w.proxyBoosted && !w.arcing) continue;
+      if (dist <= resolveWeaponRange(w, rangeBonus, attacker.onPlateau) * 1.25) {
+        this.triggerWeaponFire(attacker, spec, i, w, targetPos.x, targetPos.y, targetEntityId);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private fireAtUnit(attacker: Unit, target: Unit): boolean {
+    const spec = UNIT_SPECS[attacker.specId];
+    if (spec.requiresDeploy && attacker.deployState !== 'deployed') {
+      if ((attacker.deployState ?? 'packed') === 'packed') {
+        attacker.deployState = 'deploying';
+        attacker.deployTimer = spec.deployDuration ?? 1.8;
+      }
+      return false;
+    }
+    const tSpec = UNIT_SPECS[target.specId];
+    const { rangeBonus } = getBuildingCoverForUnit(attacker, this.buildings);
+    const picked = pickReadyWeaponForTarget(
+      attacker,
+      spec,
       target.x,
       target.y,
-      target.id,
-      spec.damage,
-      spec.damageType,
-      spec.targetDomain,
-      spec.splashRadius,
-      spec.arcing,
-      !!spec.ignoresCover,
-      this.projectileColor(spec.damageType),
-      spec.projectileSpeed
+      tSpec.radius,
+      tSpec.category === 'air',
+      tSpec.skyAltitude,
+      rangeBonus,
+      this.map.obstacles,
+      this.buildings
     );
-
-    const soundKind =
-      spec.damageType === 'aa'
-        ? 'aa'
-        : spec.damageType === 'thermal'
-          ? 'flame'
-          : spec.damage >= 35
-            ? 'cannon'
-            : 'light';
-    if (!this.silentCombat) soundEngine.playShot(soundKind);
+    if (!picked) return false;
+    this.triggerWeaponFire(
+      attacker,
+      spec,
+      picked.weaponIndex,
+      picked.weapon,
+      target.x,
+      target.y,
+      target.id
+    );
+    return true;
   }
 
-  private fireAtBuilding(attacker: Unit, bld: Building) {
-    if (attacker.reloadTimer > 0) return;
+  private fireAtBuilding(attacker: Unit, bld: Building): boolean {
     const spec = UNIT_SPECS[attacker.specId];
-    if (spec.targetDomain === 'air') return;
-    attacker.reloadTimer = spec.reloadTime;
-    attacker.angle = Math.atan2(bld.y - attacker.y, bld.x - attacker.x);
-
-    this.fireProjectile(
-      attacker.id,
-      attacker.faction,
-      attacker.x,
-      attacker.y,
+    if (spec.requiresDeploy && attacker.deployState !== 'deployed') {
+      if ((attacker.deployState ?? 'packed') === 'packed') {
+        attacker.deployState = 'deploying';
+        attacker.deployTimer = spec.deployDuration ?? 1.8;
+      }
+      return false;
+    }
+    const { rangeBonus } = getBuildingCoverForUnit(attacker, this.buildings);
+    const picked = pickReadyWeaponForTarget(
+      attacker,
+      spec,
       bld.x,
       bld.y,
-      bld.id,
-      spec.damage,
-      spec.damageType,
-      'ground',
-      spec.splashRadius,
-      spec.arcing,
-      !!spec.ignoresCover,
-      this.projectileColor(spec.damageType),
-      spec.projectileSpeed
+      bld.radius,
+      false,
+      undefined,
+      rangeBonus,
+      this.map.obstacles,
+      this.buildings,
+      bld.id
     );
-    if (!this.silentCombat) soundEngine.playShot(spec.damage >= 35 ? 'cannon' : 'light');
+    if (!picked) return false;
+    this.triggerWeaponFire(attacker, spec, picked.weaponIndex, picked.weapon, bld.x, bld.y, bld.id);
+    return true;
   }
 
-  private fireAtHq(attacker: Unit, hq: Headquarter) {
-    if (attacker.reloadTimer > 0) return;
+  private fireAtHq(attacker: Unit, hq: Headquarter): boolean {
     const spec = UNIT_SPECS[attacker.specId];
-    if (spec.targetDomain === 'air') return;
-    attacker.reloadTimer = spec.reloadTime;
-    attacker.angle = Math.atan2(hq.y - attacker.y, hq.x - attacker.x);
-
-    this.fireProjectile(
-      attacker.id,
-      attacker.faction,
-      attacker.x,
-      attacker.y,
+    if (spec.requiresDeploy && attacker.deployState !== 'deployed') {
+      if ((attacker.deployState ?? 'packed') === 'packed') {
+        attacker.deployState = 'deploying';
+        attacker.deployTimer = spec.deployDuration ?? 1.8;
+      }
+      return false;
+    }
+    const { rangeBonus } = getBuildingCoverForUnit(attacker, this.buildings);
+    const picked = pickReadyWeaponForTarget(
+      attacker,
+      spec,
       hq.x,
       hq.y,
-      hq.id,
-      spec.damage,
-      spec.damageType,
-      'ground',
-      spec.splashRadius,
-      spec.arcing,
-      !!spec.ignoresCover,
-      this.projectileColor(spec.damageType),
-      spec.projectileSpeed
+      hq.radius,
+      false,
+      undefined,
+      rangeBonus,
+      this.map.obstacles,
+      this.buildings
     );
-    if (!this.silentCombat) soundEngine.playShot(spec.damage >= 35 ? 'cannon' : 'light');
+    if (!picked) return false;
+    this.triggerWeaponFire(attacker, spec, picked.weaponIndex, picked.weapon, hq.x, hq.y, hq.id);
+    return true;
   }
 
   private fireProjectile(
@@ -6701,7 +8367,17 @@ export class GameEngine {
     arcing: boolean,
     ignoresCover: boolean,
     color: string,
-    speed: number
+    speed: number,
+    opts?: {
+      targetAltitudes?: SkyAltitude[];
+      altitudeDamageMult?: Partial<Record<SkyAltitude, number>>;
+      signalerDamageMult?: number;
+      fortificationDamageMult?: number;
+      projectileKind?: ProjectileKind;
+      isInterceptableMissile?: boolean;
+      isHoming?: boolean;
+      maxArcHeight?: number;
+    }
   ) {
     const dist = Math.max(20, distance(startX, startY, targetX, targetY));
     const duration = Math.max(0.06, dist / speed);
@@ -6724,9 +8400,17 @@ export class GameEngine {
       damage,
       damageType,
       targetDomain,
+      targetAltitudes: opts?.targetAltitudes,
+      altitudeDamageMult: opts?.altitudeDamageMult,
+      signalerDamageMult: opts?.signalerDamageMult,
+      fortificationDamageMult: opts?.fortificationDamageMult,
       splashRadius,
       arcing,
       ignoresCover,
+      projectileKind: opts?.projectileKind,
+      isHoming: opts?.isHoming ?? isHomingProjectileKind(opts?.projectileKind),
+      isInterceptableMissile: opts?.isInterceptableMissile,
+      maxArcHeight: opts?.maxArcHeight,
       color,
       trail: [{ x: startX, y: startY }],
     });
@@ -6735,38 +8419,101 @@ export class GameEngine {
   private updateProjectiles(dt: number) {
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const p = this.projectiles[i];
+      if (p.intercepted) {
+        this.projectiles.splice(i, 1);
+        continue;
+      }
 
-      if (p.targetEntityId && !p.arcing) {
+      const homing = p.isHoming ?? isHomingProjectileKind(p.projectileKind);
+      if (homing && p.targetEntityId && !p.arcing) {
         const u = this.units.find((item) => item.id === p.targetEntityId && item.hp > 0);
         if (u) {
           p.targetX = u.x;
           p.targetY = u.y;
+          // Aircraft thermal flares vs incoming AA missiles
+          if (
+            (p.projectileKind === 'aa_missile' || p.damageType === 'aa') &&
+            p.progress > 0.45 &&
+            distance(p.x, p.y, u.x, u.y) <= 92
+          ) {
+            const uSpec = UNIT_SPECS[u.specId];
+            if (uSpec.category === 'air' && (uSpec.flareCooldown ?? 0) > 0 && (u.flareCooldown ?? 0) <= 0) {
+              const flareRes = evaluateAircraftFlareDefense(
+                u,
+                this.projectiles,
+                (a, b) => this.isHostile(a, b)
+              );
+              if (flareRes.popped) {
+                pushHeatFlares(this.heatFlares, u.x, u.y, u.angle);
+                this.spawnBurst(u.x, u.y, '#FDE047', 5, 'smoke');
+                if (flareRes.decoyedProjectile === p) {
+                  this.spawnBurst(p.x, p.y, '#FDE047', 6, 'spark');
+                  this.projectiles.splice(i, 1);
+                  continue;
+                }
+              }
+            }
+          }
         }
       }
 
+      const prevX = p.x;
+      const prevY = p.y;
       p.progress += dt / p.duration;
       const t = Math.min(1, p.progress);
       const nx = p.startX + (p.targetX - p.startX) * t;
-      const arcOffset = p.arcing ? Math.sin(t * Math.PI) * 34 : 0;
+      const arcOffset = p.arcing ? computeProjectileArcElevation(p) : 0;
       const ny = p.startY + (p.targetY - p.startY) * t - arcOffset;
 
       p.x = nx;
       p.y = ny;
       p.trail.push({ x: nx, y: ny });
-      if (p.trail.length > 5) p.trail.shift();
+      if (p.trail.length > 8) p.trail.shift();
 
       if (!p.arcing) {
-        let hitBoulder = false;
-        for (const obs of this.map.obstacles) {
-          if (obs.type === 'boulder' && distance(p.x, p.y, obs.x, obs.y) <= obs.radius * 0.85) {
-            hitBoulder = true;
-            break;
-          }
-        }
-        if (hitBoulder) {
-          this.spawnBurst(p.x, p.y, '#94A3B8', 4, 'spark');
+        const boulderHit = findSegmentBoulderHit(prevX, prevY, nx, ny, this.map.obstacles);
+        if (boulderHit) {
+          this.spawnBurst(boulderHit.x, boulderHit.y, '#94A3B8', 4, 'spark');
           this.projectiles.splice(i, 1);
           continue;
+        }
+
+        // Physical mid-flight hit check for unguided bullets/shells (can catch neighboring enemies!)
+        if (!homing && p.progress > 0.04) {
+          const directHit = findDirectHitOnSegment(
+            prevX,
+            prevY,
+            nx,
+            ny,
+            p.faction,
+            p.sourceUnitId,
+            p.targetDomain,
+            p.targetAltitudes,
+            this.units,
+            this.buildings,
+            this.hqs,
+            (a, b) => this.isHostile(a, b)
+          );
+          if (directHit) {
+            if (
+              directHit.kind === 'building' &&
+              directHit.building?.isRuin &&
+              p.targetEntityId !== directHit.building.id
+            ) {
+              // Stray bullets do not waste themselves on random neutral ruins unless specifically targeted
+            } else {
+              p.x = directHit.hitX;
+              p.y = directHit.hitY;
+              p.targetX = directHit.hitX;
+              p.targetY = directHit.hitY;
+              if (directHit.unit) p.targetEntityId = directHit.unit.id;
+              else if (directHit.building) p.targetEntityId = directHit.building.id;
+              else if (directHit.hq) p.targetEntityId = directHit.hq.id;
+              this.resolveProjectileImpact(p);
+              this.projectiles.splice(i, 1);
+              continue;
+            }
+          }
         }
       }
 
@@ -6775,6 +8522,72 @@ export class GameEngine {
         this.projectiles.splice(i, 1);
       }
     }
+  }
+
+  private executeNuclearStrike(attackerFaction: FactionId, x: number, y: number) {
+    const nukeR = BUILDING_SPECS.nuke_silo.nukeRadius ?? 290;
+    const nukeDmg = BUILDING_SPECS.nuke_silo.nukeDamage ?? 1150;
+    const res = resolveNuclearBlast(
+      x,
+      y,
+      attackerFaction,
+      nukeR,
+      nukeDmg,
+      this.units,
+      this.buildings,
+      this.hqs,
+      (a, b) => this.isHostile(a, b)
+    );
+
+    this.recordDamageDealt(attackerFaction, res.totalDamageDealt);
+    for (const dead of res.killedUnits) {
+      this.recordHostility(dead.faction, attackerFaction, UNIT_SPECS[dead.specId].maxHp);
+      if (!dead.isDying) {
+        this.handleUnitDeath(dead, attackerFaction);
+      }
+    }
+    for (const bDestroyed of res.destroyedBuildings) {
+      if (!bDestroyed.isRuin) {
+        this.recordHostility(bDestroyed.faction, attackerFaction, bDestroyed.maxHp);
+      }
+      if (bDestroyed.hp <= 0) {
+        this.handleBuildingDestroyed(bDestroyed);
+      }
+    }
+    for (const hqHit of res.damagedHqs) {
+      this.recordHostility(hqHit.faction, attackerFaction, 220);
+      this.damageHq(hqHit, 0);
+    }
+
+    this.nukeFlashes.push({
+      x,
+      y,
+      radius: nukeR,
+      timer: 3.4,
+      maxTimer: 3.4,
+    });
+    this.addScorchMark(x, y, nukeR * 0.62, true);
+    this.burnTreesAtImpact(x, y, nukeR * 0.85);
+    this.spawnBurst(x, y, '#FEF08A', 38, 'flame');
+    this.spawnBurst(x, y, '#F97316', 44, 'spark');
+    this.spawnBurst(x, y, '#374151', 26, 'smoke');
+    this.spawnRing(x, y, '#FEF08A', nukeR * 1.25);
+    this.spawnRing(x, y, '#F97316', nukeR * 0.85);
+    if (!this.isBackgroundDemo) {
+      this.hitstopTimer = 0.08;
+    }
+    this.shakeTrauma = 1.0;
+    if (!this.silentCombat) soundEngine.playNukeBlast();
+  }
+
+  private burnTreesAtImpact(x: number, y: number, radius: number) {
+    const burned = burnTreesInRadius(this.map, x, y, radius);
+    if (burned.length === 0) return;
+    for (const bt of burned) {
+      this.spawnBurst(bt.x, bt.y, '#F97316', 7, 'flame');
+      this.spawnBurst(bt.x, bt.y, '#1F2937', 6, 'smoke');
+    }
+    this.getNavigationGrid().syncDynamic(this.buildings, this.hqs);
   }
 
   private recordHostility(victimFaction: FactionId, attackerFaction: FactionId, dmg: number) {
@@ -6789,19 +8602,29 @@ export class GameEngine {
   private resolveProjectileImpact(p: Projectile) {
     const attacker = this.units.find((u) => u.id === p.sourceUnitId);
     const attackerOnPlateau = attacker?.onPlateau ?? false;
+    if (canDamageBurnTrees(p.damageType, p.splashRadius, p.projectileKind, p.isNuke)) {
+      this.burnTreesAtImpact(p.targetX, p.targetY, Math.max(22, p.splashRadius));
+    }
 
     const applyToUnit = (target: Unit, falloff = 1) => {
       if (!this.isHostile(p.faction, target.faction)) return;
       const tSpec = UNIT_SPECS[target.specId];
-      if (!canTargetDomain(p.targetDomain, tSpec.armorClass)) return;
-      const { coverBonus } = getBuildingCoverForUnit(target, this.buildings);
+      const isAirTarget = tSpec.category === 'air';
+      if (!canTargetDomain(p.targetDomain, isAirTarget, p.targetAltitudes, tSpec.skyAltitude)) return;
+      const { coverBonus: bldCoverBonus } = getBuildingCoverForUnit(target, this.buildings);
+      const effectiveCoverBonus = Math.max(bldCoverBonus, target.coverBonus ?? 0);
       const dmg = calculateDamage(p.damage * falloff, p.damageType, tSpec.armorClass, {
         inCover: target.inCover,
-        coverBonus,
+        coverBonus: effectiveCoverBonus,
         ignoresCover: p.ignoresCover,
         attackerOnPlateau,
         targetOnPlateau: target.onPlateau,
         nearDepot: target.repairedByDepot,
+        isAirTarget,
+        targetAltitude: tSpec.skyAltitude,
+        altitudeDamageMult: p.altitudeDamageMult,
+        targetIsSignaler: Boolean(tSpec.isSignaler),
+        signalerDamageMult: p.signalerDamageMult,
       });
       const dealt = Math.min(Math.max(0, target.hp), dmg);
       if (dealt > 0 && target.hp > 0 && !target.boardedInId) {
@@ -6827,9 +8650,11 @@ export class GameEngine {
     if (p.splashRadius > 0) {
       for (const u of this.units) {
         if (!this.isHostile(p.faction, u.faction) || u.hp <= 0 || u.boardedInId) continue;
-        const d = distance(p.targetX, p.targetY, u.x, u.y);
-        if (d <= p.splashRadius) {
-          const falloff = 1 - (d / p.splashRadius) * 0.45;
+        const uSpec = UNIT_SPECS[u.specId];
+        const rawDist = distance(p.targetX, p.targetY, u.x, u.y);
+        const effDist = Math.max(0, rawDist - uSpec.radius * 0.75);
+        if (effDist <= p.splashRadius) {
+          const falloff = 1 - (effDist / p.splashRadius) * 0.45;
           applyToUnit(u, falloff);
         }
       }
@@ -6840,6 +8665,8 @@ export class GameEngine {
           const bSpec = BUILDING_SPECS[b.type];
           const dmg = calculateDamage(p.damage * 0.9, p.damageType, bSpec.armorClass, {
             ignoresCover: p.ignoresCover,
+            underConstruction: b.underConstruction,
+            fortificationDamageMult: p.fortificationDamageMult,
           });
           const dealt = Math.min(Math.max(0, b.hp), dmg);
           b.hp -= dmg;
@@ -6855,7 +8682,11 @@ export class GameEngine {
           !hq.destroyed &&
           distance(p.targetX, p.targetY, hq.x, hq.y) - hq.radius <= p.splashRadius
         ) {
-          const dmg = calculateDamage(p.damage * 0.9, p.damageType, 'heavy', { ignoresCover: true });
+          const dmg = calculateDamage(p.damage * 0.9, p.damageType, 'fortification', {
+            ignoresCover: true,
+            hqArmorMult: getHqCombatProfile(hq).armorDamageMult,
+            fortificationDamageMult: p.fortificationDamageMult,
+          });
           const dealt = Math.min(Math.max(0, hq.hp), dmg);
           this.recordDamageDealt(p.faction, dealt);
           this.recordHostility(hq.faction, p.faction, dmg * 1.6);
@@ -6869,27 +8700,77 @@ export class GameEngine {
         this.addScorchMark(p.targetX, p.targetY, p.splashRadius * 0.55);
         if (!this.silentCombat) soundEngine.playExplosion(p.splashRadius >= 45);
       }
-    } else if (p.targetEntityId) {
-      const targetUnit = this.units.find(
-        (u) => u.id === p.targetEntityId && u.hp > 0 && this.isHostile(p.faction, u.faction)
-      );
-      if (targetUnit) {
+    } else {
+      const homing = p.isHoming ?? isHomingProjectileKind(p.projectileKind);
+      const targetUnit = p.targetEntityId
+        ? this.units.find(
+            (u) => u.id === p.targetEntityId && u.hp > 0 && this.isHostile(p.faction, u.faction)
+          )
+        : undefined;
+      if (
+        targetUnit &&
+        (homing || distance(p.targetX, p.targetY, targetUnit.x, targetUnit.y) <= UNIT_SPECS[targetUnit.specId].radius + 5)
+      ) {
+        const tSpec = UNIT_SPECS[targetUnit.specId];
         applyToUnit(targetUnit, 1);
-        this.spawnBurst(p.targetX, p.targetY, p.color, 4, 'spark');
+        if (shouldTriggerArmorRicochet(p.damageType, tSpec.armorClass)) {
+          this.spawnBurst(p.targetX, p.targetY, '#FEF08A', 7, 'spark');
+          if (!this.silentCombat) soundEngine.playRicochet();
+        } else {
+          this.spawnBurst(p.targetX, p.targetY, p.color, 4, 'spark');
+        }
         return;
       }
-      const targetBld = this.buildings.find(
-        (b) =>
-          b.id === p.targetEntityId &&
-          b.hp > 0 &&
-          (b.isRuin || this.isHostile(p.faction, b.faction))
-      );
-      if (targetBld) {
+
+      // Check if an unguided bullet missed original target but landed right on a neighboring enemy
+      if (!homing) {
+        let strayUnit: Unit | undefined;
+        let strayDist = Infinity;
+        for (const u of this.units) {
+          if (u.hp <= 0 || u.boardedInId || !this.isHostile(p.faction, u.faction)) continue;
+          const uSpec = UNIT_SPECS[u.specId];
+          if (!canTargetDomain(p.targetDomain, uSpec.category === 'air', p.targetAltitudes, uSpec.skyAltitude)) continue;
+          const d = distance(p.targetX, p.targetY, u.x, u.y);
+          if (d <= uSpec.radius + 5 && d < strayDist) {
+            strayDist = d;
+            strayUnit = u;
+          }
+        }
+        if (strayUnit) {
+          const sSpec = UNIT_SPECS[strayUnit.specId];
+          applyToUnit(strayUnit, 1);
+          if (shouldTriggerArmorRicochet(p.damageType, sSpec.armorClass)) {
+            this.spawnBurst(p.targetX, p.targetY, '#FEF08A', 7, 'spark');
+            if (!this.silentCombat) soundEngine.playRicochet();
+          } else {
+            this.spawnBurst(p.targetX, p.targetY, p.color, 4, 'spark');
+          }
+          return;
+        }
+      }
+
+      const targetBld = p.targetEntityId
+        ? this.buildings.find(
+            (b) =>
+              b.id === p.targetEntityId &&
+              b.hp > 0 &&
+              (b.isRuin || this.isHostile(p.faction, b.faction))
+          )
+        : undefined;
+      if (
+        targetBld &&
+        (homing || distance(p.targetX, p.targetY, targetBld.x, targetBld.y) <= targetBld.radius + 5)
+      ) {
+        const bArmor = BUILDING_SPECS[targetBld.type].armorClass;
         const dmg = calculateDamage(
           p.damage,
           p.damageType,
-          BUILDING_SPECS[targetBld.type].armorClass,
-          { ignoresCover: p.ignoresCover }
+          bArmor,
+          {
+            ignoresCover: p.ignoresCover,
+            underConstruction: targetBld.underConstruction,
+            fortificationDamageMult: p.fortificationDamageMult,
+          }
         );
         const dealt = Math.min(Math.max(0, targetBld.hp), dmg);
         targetBld.hp -= dmg;
@@ -6897,20 +8778,42 @@ export class GameEngine {
         this.recordDamageDealt(p.faction, dealt);
         if (!targetBld.isRuin) this.recordHostility(targetBld.faction, p.faction, dmg);
         if (targetBld.hp <= 0) this.handleBuildingDestroyed(targetBld);
-        this.spawnBurst(p.targetX, p.targetY, p.color, 5, 'spark');
+        if (shouldTriggerArmorRicochet(p.damageType, bArmor)) {
+          this.spawnBurst(p.targetX, p.targetY, '#FEF08A', 6, 'spark');
+          if (!this.silentCombat) soundEngine.playRicochet();
+        } else {
+          this.spawnBurst(p.targetX, p.targetY, p.color, 5, 'spark');
+        }
         return;
       }
-      const targetHq = this.hqs.find(
-        (h) =>
-          h.id === p.targetEntityId && this.isHostile(p.faction, h.faction) && !h.destroyed
-      );
-      if (targetHq) {
-        const dmg = calculateDamage(p.damage, p.damageType, 'heavy', { ignoresCover: true });
+
+      const targetHq = p.targetEntityId
+        ? this.hqs.find(
+            (h) =>
+              h.id === p.targetEntityId && this.isHostile(p.faction, h.faction) && !h.destroyed
+          )
+        : undefined;
+      if (
+        targetHq &&
+        (homing || distance(p.targetX, p.targetY, targetHq.x, targetHq.y) <= targetHq.radius + 5)
+      ) {
+        const dmg = calculateDamage(p.damage, p.damageType, 'fortification', {
+          ignoresCover: true,
+          hqArmorMult: getHqCombatProfile(targetHq).armorDamageMult,
+          fortificationDamageMult: p.fortificationDamageMult,
+        });
         const dealt = Math.min(Math.max(0, targetHq.hp), dmg);
         this.recordDamageDealt(p.faction, dealt);
         this.recordHostility(targetHq.faction, p.faction, dmg * 1.6);
         this.damageHq(targetHq, dmg);
         this.spawnBurst(p.targetX, p.targetY, p.color, 6, 'spark');
+        return;
+      }
+
+      // Missed direct-fire shot hits the ground cleanly with dust/ash puff
+      this.spawnBurst(p.targetX, p.targetY, '#94A3B8', 3, 'smoke');
+      if (p.projectileKind === 'ap_shell' || p.projectileKind === 'shell') {
+        this.spawnBurst(p.targetX, p.targetY, '#CBD5E1', 2, 'spark');
       }
     }
   }
@@ -6947,6 +8850,13 @@ export class GameEngine {
     const heavy = spec.category !== 'infantry';
     this.spawnBurst(u.x, u.y, heavy ? '#F97316' : '#EF4444', heavy ? 16 : 7, 'spark');
     if (heavy) {
+      if (spec.category === 'vehicle') {
+        const wreck = createVehicleWreck(u, this.getFactionColor(u.faction));
+        if (wreck) {
+          if (this.vehicleWrecks.length >= 36) this.vehicleWrecks.shift();
+          this.vehicleWrecks.push(wreck);
+        }
+      }
       this.spawnBurst(u.x, u.y, '#374151', 6, 'smoke');
       this.spawnRing(u.x, u.y, '#F59E0B', spec.radius * 2.2);
       this.addScorchMark(u.x, u.y, spec.radius * 1.1);
@@ -6956,6 +8866,8 @@ export class GameEngine {
   }
 
   private handleBuildingDestroyed(b: Building) {
+    if (b.hp <= 0 && (b as { _destroyedHandled?: boolean })._destroyedHandled) return;
+    (b as { _destroyedHandled?: boolean })._destroyedHandled = true;
     b.hp = 0;
     for (const pid of b.garrisonIds) {
       const p = this.units.find((u) => u.id === pid);
@@ -6967,12 +8879,40 @@ export class GameEngine {
       }
     }
     b.garrisonIds = [];
+    if (b.faction === 'player') {
+      this.refreshPlayerIncomePerSec();
+    }
     this.spawnBurst(b.x, b.y, '#F97316', 18, 'spark');
     this.spawnBurst(b.x, b.y, '#1F2937', 8, 'smoke');
     this.spawnRing(b.x, b.y, '#EF4444', b.radius * 2.1);
     this.addScorchMark(b.x, b.y, b.radius * 1.1);
     this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.28);
     if (!this.silentCombat) soundEngine.playExplosion(true);
+
+    // Volatile Extractor detonation damages ALL nearby friendlies, enemies, and buildings (chain explosion!)
+    if (b.type === 'extractor' && !b.isRuin && !b.underConstruction) {
+      const expRes = resolveExtractorExplosion(b, this.units, this.buildings, this.hqs);
+      const expR = BUILDING_SPECS.extractor.explosionRadius ?? 118;
+      this.spawnBurst(b.x, b.y, '#FACC15', 22, 'flame');
+      this.spawnRing(b.x, b.y, '#F97316', expR);
+      this.addScorchMark(b.x, b.y, expR * 0.52);
+      this.burnTreesAtImpact(b.x, b.y, expR * 0.85);
+      for (const uid of expRes.damagedUnitIds) {
+        const uHit = this.units.find((u) => u.id === uid);
+        if (uHit && uHit.hp <= 0 && !uHit.isDying) {
+          this.handleUnitDeath(uHit);
+        }
+      }
+      for (const bDestroyed of expRes.chainDestroyedBuildings) {
+        this.handleBuildingDestroyed(bDestroyed);
+      }
+      for (const hid of expRes.damagedHqIds) {
+        const hqHit = this.hqs.find((h) => h.id === hid);
+        if (hqHit && hqHit.hp <= 0 && !hqHit.destroyed) {
+          this.damageHq(hqHit, 0);
+        }
+      }
+    }
   }
 
   private checkTeamMatchResolution(): boolean {
@@ -7223,11 +9163,20 @@ export class GameEngine {
     p.kind = 'ring';
   }
 
-  private addScorchMark(x: number, y: number, radius: number) {
+  private addScorchMark(x: number, y: number, radius: number, isRadioactive = false) {
     if (this.scorchMarks.length >= MAX_SCORCH_MARKS) {
       this.scorchMarks.shift();
     }
-    this.scorchMarks.push({ x, y, radius, alpha: 0.24 });
+    this.scorchMarks.push({
+      x,
+      y,
+      radius,
+      alpha: isRadioactive ? 0.52 : 0.24,
+      isNuclear: isRadioactive,
+      isRadioactive,
+      craterRim: isRadioactive || radius >= LARGE_CRATER_MIN_RADIUS,
+      age: 0,
+    });
   }
 
   private updateParticles(dt: number) {
@@ -7281,8 +9230,52 @@ export class GameEngine {
       if (u) {
         const spec = UNIT_SPECS[u.specId];
         const ownerHq = this.getHq(u.faction);
+        const deployDur = spec.deployDuration ?? 1.8;
+        const deployState = spec.requiresDeploy ? (u.deployState ?? 'packed') : undefined;
+        let deployProgress: number | undefined;
+        if (spec.requiresDeploy) {
+          if (deployState === 'deployed') deployProgress = 1;
+          else if (deployState === 'deploying') {
+            deployProgress = Math.max(0, Math.min(1, 1 - (u.deployTimer ?? 0) / deployDur));
+          } else if (deployState === 'packing') {
+            deployProgress = Math.max(0, Math.min(1, (u.deployTimer ?? 0) / 0.9));
+          } else {
+            deployProgress = 0;
+          }
+        }
+        const stealthRevealed = spec.isStealth
+          ? (u.stealthRevealedTimer ?? 0) > 0 ||
+            this.activeRevealSources.some(
+              (src) =>
+                this.isHostile(src.faction, u.faction) &&
+                distance(u.x, u.y, src.x, src.y) <= src.radius
+            )
+          : undefined;
+
+        const passengerVehicles = u.passengers.filter((pid) => {
+          const pu = this.units.find((item) => item.id === pid);
+          return pu && UNIT_SPECS[pu.specId].category === 'vehicle';
+        }).length;
+        const cargoLabel =
+          spec.dropsLightVehicle && passengerVehicles > 0
+            ? 'Техника на борту (1/1)'
+            : spec.transportCapacity && spec.transportCapacity > 0
+              ? spec.dropsLightVehicle
+                ? `${u.passengers.length}/${spec.transportCapacity} пех. или 1 лёгк. тех.`
+                : `${u.passengers.length}/${spec.transportCapacity} пехоты`
+              : undefined;
+        const radarBoosted = isPointBoostedByFriendlyRadar(
+          u.x,
+          u.y,
+          u.faction,
+          this.buildings,
+          (a, b) => !this.isHostile(a, b)
+        );
+
         selectedSummary = {
           kind: 'unit',
+          specId: u.specId,
+          faction: u.faction,
           title: spec.name,
           subtitle:
             (this.isSpectatingMatch() || u.faction !== 'player') && ownerHq
@@ -7294,15 +9287,34 @@ export class GameEngine {
           damage: spec.damage,
           damageTypeLabel: DAMAGE_TYPE_LABELS[spec.damageType],
           armorClassLabel: ARMOR_CLASS_LABELS[spec.armorClass],
+          skyAltitudeLabel: spec.skyAltitude ? SKY_ALTITUDE_LABELS[spec.skyAltitude] : undefined,
+          weapons: buildWeaponHudReadouts(u, spec),
           range: spec.range,
           speed: spec.speed,
           strengths: spec.strengths,
           weaknesses: spec.weaknesses,
           passengersCount: u.passengers.length,
           passengersCap: spec.transportCapacity,
+          cargoLabel,
           inCover: u.inCover,
+          coverKind: u.coverKind ?? null,
+          coverBonus: u.coverBonus ?? 0,
           onPlateau: u.onPlateau,
+          inShallows: Boolean(u.inShallows),
+          inForest: Boolean(u.inForest),
+          radarBoosted,
+          ewJammed: Boolean(u.ewJammed),
           canUnload: u.faction === 'player' && !this.spectatingAfterDefeat && u.passengers.length > 0,
+          isStealth: Boolean(spec.isStealth),
+          stealthRevealed,
+          isSignaler: Boolean(spec.isSignaler),
+          proxyCooldown: spec.isSignaler
+            ? Math.max(0, Number((u.proxyCooldown ?? 0).toFixed(1)))
+            : undefined,
+          proxyMaxCooldown: spec.isSignaler ? (spec.proxyCooldown ?? 24) : undefined,
+          requiresDeploy: Boolean(spec.requiresDeploy),
+          deployState,
+          deployProgress,
           stance:
             !this.isSpectatingMatch() && u.faction === 'player' ? getUnitStance(u) : undefined,
           isPatrolling:
@@ -7374,6 +9386,9 @@ export class GameEngine {
           squadId: sharedSquad,
           unitGroups,
           canUnload,
+          requiresDeploy: playerSel.some((u) => u.specId === 'veh_howitzer'),
+          deployState: playerSel.find((u) => u.specId === 'veh_howitzer')?.deployState ?? undefined,
+          isSignaler: playerSel.some((u) => Boolean(UNIT_SPECS[u.specId].isSignaler)),
           stance: sharedStance,
           isPatrolling: playerSel.length > 0 ? anyPatrolling : undefined,
           patrolWaypointsCount: anyPatrolling ? patrolWpCount : undefined,
@@ -7383,14 +9398,29 @@ export class GameEngine {
       const b = this.buildings.find((item) => item.id === this.selectedBuildingId && item.hp > 0);
       if (b) {
         const bSpec = BUILDING_SPECS[b.type];
+        const isSilo = b.type === 'missile_silo' || b.type === 'nuke_silo';
+        const hasFriendlyProxy =
+          isSilo &&
+          this.proxyZones.some((z) => z.ttl > 0 && !this.isHostile(b.faction, z.faction));
+        const siloCooldown = isSilo
+          ? Math.max(0, Number((b.siloCooldown ?? 0).toFixed(1)))
+          : undefined;
+        const canFireSiloNow =
+          isSilo &&
+          !b.isRuin &&
+          !b.underConstruction &&
+          b.faction === 'player' &&
+          !this.spectatingAfterDefeat &&
+          (b.siloCooldown ?? 0) <= 0 &&
+          this.economy.gold >= (bSpec.launchCost ?? 0) &&
+          (!bSpec.requiresProxyForFire || hasFriendlyProxy);
+
         selectedSummary = b.isRuin
           ? {
               kind: 'building',
+              buildingType: b.type,
               title: `Руины · ${bSpec.name}`,
-              subtitle:
-                b.type === 'sandbags'
-                  ? 'Нейтральные руины. Всё ещё дают укрытие пехоте; можно разрушить.'
-                  : 'Нейтральные руины. Активные функции отключены; можно разрушить.',
+              subtitle: 'Нейтральные руины. Активные функции отключены; можно разрушить.',
               hp: Math.round(b.hp),
               maxHp: b.maxHp,
               armorClassLabel: ARMOR_CLASS_LABELS[bSpec.armorClass],
@@ -7398,13 +9428,31 @@ export class GameEngine {
             }
           : {
               kind: 'building',
-              title: bSpec.name,
-              subtitle: bSpec.description,
+              buildingType: b.type,
+              faction: b.faction,
+              title: b.underConstruction ? `${bSpec.name} (Стройка)` : bSpec.name,
+              subtitle: b.underConstruction
+                ? 'Возводится: повышена уязвимость (+45%), функции включатся после завершения.'
+                : bSpec.description,
               hp: Math.round(b.hp),
               maxHp: b.maxHp,
               armorClassLabel: ARMOR_CLASS_LABELS[bSpec.armorClass],
               garrisonCount: b.garrisonIds.length,
               garrisonCap: bSpec.garrisonCapacity,
+              underConstruction: Boolean(b.underConstruction),
+              buildProgress: b.underConstruction ? Math.max(0, Math.min(1, b.buildProgress ?? 0)) : 1,
+              siloCooldown,
+              siloMaxCooldown: bSpec.launchCooldown,
+              launchCost: bSpec.launchCost,
+              requiresProxyForFire: Boolean(bSpec.requiresProxyForFire),
+              canFireSiloNow,
+              radarBoosted: isPointBoostedByFriendlyRadar(
+                b.x,
+                b.y,
+                b.faction,
+                this.buildings,
+                (a, c) => !this.isHostile(a, c)
+              ),
               canUnload:
                 b.faction === 'player' &&
                 !this.spectatingAfterDefeat &&
@@ -7415,7 +9463,12 @@ export class GameEngine {
       const hq = this.getHq(this.selectedHqFaction);
       if (hq) {
         const tierInfo = ECONOMY_TIERS[hq.econLevel];
-        const turret = getHqTurretStats(hq.econLevel);
+        const profile = getHqCombatProfile(hq);
+        const branchLabel = hq.hqFinal
+          ? HQ_FINAL_SPECS[hq.hqFinal].name
+          : hq.hqBranch
+            ? HQ_BRANCH_SPECS[hq.hqBranch].name
+            : 'Турель крыши';
         const teamSuffix = this.isTeamBattle()
           ? this.battleMode === 'observer'
             ? ` · Команда ${this.getFactionTeam(hq.faction)}`
@@ -7425,15 +9478,21 @@ export class GameEngine {
           : '';
         selectedSummary = {
           kind: 'hq',
+          faction: hq.faction,
           title: hq.faction === 'player' ? 'Ваш Штаб' : `Штаб: ${hq.name}${teamSuffix}`,
-          subtitle: `${HQ_DESIGN_LABELS[hq.designVariant]} · Ур. ${hq.econLevel + 1}/6 (+${tierInfo.income} з/с, макс. ${tierInfo.maxGold} з)`,
+          subtitle: `${HQ_DESIGN_LABELS[hq.designVariant]} · Ур. ${hq.econLevel + 1}/6 (+${tierInfo.income + profile.incomeBonusBase} з/с, макс. ${tierInfo.maxGold} з)`,
           hp: Math.round(hq.hp),
           maxHp: hq.maxHp,
-          damage: turret.damage,
-          damageTypeLabel: 'Турель крыши',
-          armorClassLabel: 'Тяжёлая броня',
-          range: turret.range,
+          damage: profile.turretDamage,
+          damageTypeLabel: branchLabel,
+          armorClassLabel: ARMOR_CLASS_LABELS.fortification,
+          range: profile.turretRange,
           econLevel: hq.econLevel,
+          hqBranch: hq.hqBranch ?? null,
+          hqFinal: hq.hqFinal ?? null,
+          hqSpecialCooldown: Math.max(0, Number((hq.specialCooldown ?? 0).toFixed(1))),
+          hqSpecialMaxCooldown: hq.hqFinal ? HQ_FINAL_SPECS[hq.hqFinal].activeCooldownSec : undefined,
+          hqTerritoryRadius: Math.round(getEffectiveHqTerritoryRadius(hq)),
         };
       }
     }
@@ -7451,6 +9510,8 @@ export class GameEngine {
         hp: Math.round(hq.hp),
         maxHp: hq.maxHp,
         destroyed: hq.destroyed,
+        hqBranch: hq.hqBranch ?? null,
+        hqFinal: hq.hqFinal ?? null,
         difficulty:
           hq.faction === 'player'
             ? undefined
@@ -7487,6 +9548,8 @@ export class GameEngine {
       terrainTemplate: this.terrainTemplate,
       resolvedTerrain: this.map.resolvedTerrain,
       coverDensity: this.coverDensity,
+      obstacleSettings: cloneObstacleSettings(this.obstacleSettings),
+      useCustomObstacles: this.useCustomObstacles,
       seed: this.map.seed,
       gold: Math.floor(this.economy.gold),
       maxGold: this.economy.maxGold,
@@ -7499,11 +9562,14 @@ export class GameEngine {
       playerHqDestroyed: activePlayerHq ? activePlayerHq.destroyed : true,
       playerHqUnderAttack: this.playerHqUnderAttackTimer > 0,
       playerHqOffscreenAlertNonce: this.playerHqOffscreenAlertSeq,
+      playerHqBranch: activePlayerHq?.hqBranch ?? null,
+      playerHqFinal: activePlayerHq?.hqFinal ?? null,
       selectedUnitIds: Array.from(this.selectedUnitIds),
       selectedBuildingId: this.selectedBuildingId,
       selectedHqFaction: this.selectedHqFaction,
       hqRallyMode: this.hqRallyMode,
       playerRallyPoints: cloneHqRallyPoints(this.playerRallyPoints),
+      abilityAimMode: this.abilityAimMode,
       selectedSummary,
       squadCounts,
       lastSquadFeedback: this.lastSquadFeedback ? { ...this.lastSquadFeedback } : null,
@@ -7534,6 +9600,16 @@ export class GameEngine {
       productionQueue: this.productionQueue.map((item) => ({ ...item })),
       goldExact: this.economy.gold,
       unitAutoSquad: { ...this.unitAutoSquad },
+      buildingCounts: getFactionBuildingCounts(this.buildings, 'player'),
+      pendingNukes: this.pendingNukes.map((n) => ({ ...n })),
+      activeNukes: this.pendingNukes
+        .filter((n) => !n.aborted)
+        .map((n) => ({
+          x: n.x,
+          y: n.y,
+          countdown: Math.max(0, Number(n.timer.toFixed(1))),
+          faction: n.faction,
+        })),
       gameSpeed: this.gameSpeed,
       volume: soundEngine.volume,
       muted: soundEngine.muted,

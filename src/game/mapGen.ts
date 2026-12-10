@@ -1,11 +1,18 @@
-import { MAP_SIZE_CONFIGS } from './catalog';
+import {
+  createDefaultObstacleSettings,
+  getDefaultRockStyleForTerrain,
+  MAP_SIZE_CONFIGS,
+} from './catalog';
 import {
   BridgeWaypoint,
   CoverDensity,
   IslandShape,
   MapData,
+  MapObstacleSettings,
   MapSizeLevel,
   Obstacle,
+  ObstacleCountLevel,
+  ObstacleSizeLevel,
   ObstacleType,
   TerrainTemplate,
   Vec2,
@@ -447,13 +454,366 @@ function generateArchipelagoGeometry(
   };
 }
 
+const OBSTACLE_COUNT_MULT: Record<ObstacleCountLevel, number> = {
+  none: 0,
+  low: 0.44,
+  medium: 1.0,
+  high: 1.88,
+  max: 3.45,
+};
+
+function carveGuaranteedHqPasses(
+  obstacles: Obstacle[],
+  hqPositions: Vec2[],
+  landPolygons: Vec2[][],
+  fordPolygons: Vec2[][],
+  width: number,
+  height: number
+): void {
+  if (hqPositions.length <= 1) return;
+  let hasBoulders = false;
+  for (let i = 0; i < obstacles.length; i++) {
+    if (obstacles[i].type === 'boulder') {
+      hasBoulders = true;
+      break;
+    }
+  }
+  if (!hasBoulders) return;
+
+  const cellSize = 26;
+  const cols = Math.max(8, Math.ceil(width / cellSize));
+  const rows = Math.max(8, Math.ceil(height / cellSize));
+  const total = cols * rows;
+  const half = cellSize * 0.5;
+
+  const allPolys = [...landPolygons, ...fordPolygons].filter((p) => p.length >= 3);
+  const polyBounds = allPolys.map((poly) => {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const p of poly) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    return { poly, minX, maxX, minY, maxY };
+  });
+
+  const landGrid = new Uint8Array(total);
+  for (let gy = 0; gy < rows; gy++) {
+    const wy = gy * cellSize + half;
+    const rowOff = gy * cols;
+    for (let gx = 0; gx < cols; gx++) {
+      const wx = gx * cellSize + half;
+      for (let i = 0; i < polyBounds.length; i++) {
+        const b = polyBounds[i];
+        if (wx >= b.minX && wx <= b.maxX && wy >= b.minY && wy <= b.maxY) {
+          if (pointInPolygon(wx, wy, b.poly)) {
+            landGrid[rowOff + gx] = 1;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  const findNearestLandCell = (wx: number, wy: number): number => {
+    const cx = Math.max(0, Math.min(cols - 1, Math.floor(wx / cellSize)));
+    const cy = Math.max(0, Math.min(rows - 1, Math.floor(wy / cellSize)));
+    if (landGrid[cy * cols + cx] === 1) return cy * cols + cx;
+    let bestIdx = cy * cols + cx;
+    let bestD = Infinity;
+    for (let r = 1; r <= 6; r++) {
+      for (let dy = -r; dy <= r; dy++) {
+        const ny = cy + dy;
+        if (ny < 0 || ny >= rows) continue;
+        for (let dx = -r; dx <= r; dx++) {
+          const nx = cx + dx;
+          if (nx < 0 || nx >= cols) continue;
+          const idx = ny * cols + nx;
+          if (landGrid[idx] === 1) {
+            const d = dx * dx + dy * dy;
+            if (d < bestD) {
+              bestD = d;
+              bestIdx = idx;
+            }
+          }
+        }
+      }
+      if (bestD < Infinity) return bestIdx;
+    }
+    return bestIdx;
+  };
+
+  const hqCells = hqPositions.map((hq) => findNearestLandCell(hq.x, hq.y));
+  const DIRS: readonly [number, number, number][] = [
+    [1, 0, 1],
+    [-1, 0, 1],
+    [0, 1, 1],
+    [0, -1, 1],
+    [1, 1, Math.SQRT2],
+    [1, -1, Math.SQRT2],
+    [-1, 1, Math.SQRT2],
+    [-1, -1, Math.SQRT2],
+  ];
+
+  const passable = new Uint8Array(total);
+  const bfsVisited = new Uint8Array(total);
+  const bfsQueue = new Int32Array(total);
+
+  const computeReachable = (): number[] => {
+    passable.set(landGrid);
+    for (let i = 0; i < obstacles.length; i++) {
+      const obs = obstacles[i];
+      if (obs.type !== 'boulder') continue;
+      const rad = obs.radius + 20;
+      const radSq = rad * rad;
+      const minGx = Math.max(0, Math.floor((obs.x - rad) / cellSize));
+      const maxGx = Math.min(cols - 1, Math.floor((obs.x + rad) / cellSize));
+      const minGy = Math.max(0, Math.floor((obs.y - rad) / cellSize));
+      const maxGy = Math.min(rows - 1, Math.floor((obs.y + rad) / cellSize));
+      for (let gy = minGy; gy <= maxGy; gy++) {
+        const dy = gy * cellSize + half - obs.y;
+        const dySq = dy * dy;
+        const rowOff = gy * cols;
+        for (let gx = minGx; gx <= maxGx; gx++) {
+          const dx = gx * cellSize + half - obs.x;
+          if (dx * dx + dySq <= radSq) {
+            passable[rowOff + gx] = 0;
+          }
+        }
+      }
+    }
+
+    bfsVisited.fill(0);
+    const startIdx = hqCells[0];
+    passable[startIdx] = 1;
+    bfsVisited[startIdx] = 1;
+    let head = 0;
+    let tail = 0;
+    bfsQueue[tail++] = startIdx;
+
+    while (head < tail) {
+      const cur = bfsQueue[head++];
+      const cx = cur % cols;
+      const cy = Math.floor(cur / cols);
+      for (let d = 0; d < 8; d++) {
+        const dx = DIRS[d][0];
+        const dy = DIRS[d][1];
+        const nx = cx + dx;
+        const ny = cy + dy;
+        if (nx < 0 || nx >= cols || ny < 0 || ny >= rows) continue;
+        const nIdx = ny * cols + nx;
+        if (bfsVisited[nIdx] || passable[nIdx] === 0) continue;
+        if (dx !== 0 && dy !== 0) {
+          if (passable[cy * cols + nx] === 0 || passable[ny * cols + cx] === 0) continue;
+        }
+        bfsVisited[nIdx] = 1;
+        bfsQueue[tail++] = nIdx;
+      }
+    }
+
+    const missing: number[] = [];
+    for (let k = 1; k < hqCells.length; k++) {
+      if (!bfsVisited[hqCells[k]]) {
+        missing.push(k);
+      }
+    }
+    return missing;
+  };
+
+  let unreachable = computeReachable();
+  if (unreachable.length === 0) return;
+
+  // Allocate Dijkstra buffers only if at least one HQ is sealed off
+  const cellPenalty = new Float32Array(total);
+  const distArr = new Float32Array(total);
+  const parentArr = new Int32Array(total);
+  const closedArr = new Uint8Array(total);
+  const heapIdx = new Int32Array(total);
+  const heapDist = new Float32Array(total);
+  const heapPos = new Int32Array(total);
+
+  for (let pass = 0; pass < hqPositions.length + 2 && unreachable.length > 0; pass++) {
+    cellPenalty.fill(1);
+    for (let i = 0; i < total; i++) {
+      if (landGrid[i] === 0) cellPenalty[i] = 1e6;
+    }
+    for (let i = 0; i < obstacles.length; i++) {
+      const obs = obstacles[i];
+      if (obs.type !== 'boulder') continue;
+      const rad = obs.radius + 22;
+      const radSq = rad * rad;
+      const minGx = Math.max(0, Math.floor((obs.x - rad) / cellSize));
+      const maxGx = Math.min(cols - 1, Math.floor((obs.x + rad) / cellSize));
+      const minGy = Math.max(0, Math.floor((obs.y - rad) / cellSize));
+      const maxGy = Math.min(rows - 1, Math.floor((obs.y + rad) / cellSize));
+      for (let gy = minGy; gy <= maxGy; gy++) {
+        const dy = gy * cellSize + half - obs.y;
+        const dySq = dy * dy;
+        const rowOff = gy * cols;
+        for (let gx = minGx; gx <= maxGx; gx++) {
+          const dx = gx * cellSize + half - obs.x;
+          if (dx * dx + dySq <= radSq) {
+            cellPenalty[rowOff + gx] += 250;
+          }
+        }
+      }
+    }
+
+    const unreachableMask = new Uint8Array(total);
+    for (let k = 0; k < unreachable.length; k++) {
+      unreachableMask[hqCells[unreachable[k]]] = 1;
+    }
+
+    distArr.fill(Infinity);
+    parentArr.fill(-1);
+    closedArr.fill(0);
+    heapPos.fill(-1);
+    let heapLen = 0;
+
+    const pushOrDecrease = (cell: number, d: number) => {
+      let pos = heapPos[cell];
+      if (pos === -1) {
+        pos = heapLen++;
+        heapIdx[pos] = cell;
+        heapDist[pos] = d;
+        heapPos[cell] = pos;
+      } else if (d < heapDist[pos]) {
+        heapDist[pos] = d;
+      } else {
+        return;
+      }
+      while (pos > 0) {
+        const p = (pos - 1) >> 1;
+        if (heapDist[pos] >= heapDist[p]) break;
+        const idxA = heapIdx[pos];
+        const distA = heapDist[pos];
+        heapIdx[pos] = heapIdx[p];
+        heapDist[pos] = heapDist[p];
+        heapPos[heapIdx[pos]] = pos;
+        heapIdx[p] = idxA;
+        heapDist[p] = distA;
+        heapPos[idxA] = p;
+        pos = p;
+      }
+    };
+
+    const popMin = (): number => {
+      const top = heapIdx[0];
+      heapPos[top] = -1;
+      heapLen--;
+      if (heapLen > 0) {
+        const lastIdx = heapIdx[heapLen];
+        const lastD = heapDist[heapLen];
+        let pos = 0;
+        while (true) {
+          const left = (pos << 1) + 1;
+          if (left >= heapLen) break;
+          const right = left + 1;
+          let smallest = left;
+          if (right < heapLen && heapDist[right] < heapDist[left]) {
+            smallest = right;
+          }
+          if (lastD <= heapDist[smallest]) break;
+          heapIdx[pos] = heapIdx[smallest];
+          heapDist[pos] = heapDist[smallest];
+          heapPos[heapIdx[pos]] = pos;
+          pos = smallest;
+        }
+        heapIdx[pos] = lastIdx;
+        heapDist[pos] = lastD;
+        heapPos[lastIdx] = pos;
+      }
+      return top;
+    };
+
+    // Multi-source Dijkstra from all currently reachable passable cells toward nearest sealed HQ
+    for (let i = 0; i < total; i++) {
+      if (bfsVisited[i]) {
+        distArr[i] = 0;
+        pushOrDecrease(i, 0);
+      }
+    }
+
+    let foundGoal = -1;
+    while (heapLen > 0) {
+      const cur = popMin();
+      if (closedArr[cur]) continue;
+      closedArr[cur] = 1;
+      if (unreachableMask[cur]) {
+        foundGoal = cur;
+        break;
+      }
+      const cx = cur % cols;
+      const cy = Math.floor(cur / cols);
+      const baseD = distArr[cur];
+      for (let d = 0; d < 8; d++) {
+        const dx = DIRS[d][0];
+        const dy = DIRS[d][1];
+        const nx = cx + dx;
+        const ny = cy + dy;
+        if (nx < 0 || nx >= cols || ny < 0 || ny >= rows) continue;
+        const nIdx = ny * cols + nx;
+        if (closedArr[nIdx]) continue;
+        if (dx !== 0 && dy !== 0) {
+          if (landGrid[cy * cols + nx] === 0 && landGrid[ny * cols + cx] === 0) continue;
+        }
+        const candD = baseD + DIRS[d][2] * cellPenalty[nIdx];
+        if (candD < distArr[nIdx]) {
+          distArr[nIdx] = candD;
+          parentArr[nIdx] = cur;
+          pushOrDecrease(nIdx, candD);
+        }
+      }
+    }
+
+    if (foundGoal === -1) break;
+
+    const pathPoints: Vec2[] = [];
+    let trace = foundGoal;
+    while (trace !== -1) {
+      const tx = (trace % cols) * cellSize + half;
+      const ty = Math.floor(trace / cols) * cellSize + half;
+      pathPoints.push({ x: tx, y: ty });
+      trace = parentArr[trace];
+    }
+
+    let removedCount = 0;
+    for (let i = obstacles.length - 1; i >= 0; i--) {
+      const obs = obstacles[i];
+      if (obs.type !== 'boulder') continue;
+      const clearRadSq = (obs.radius + 42) * (obs.radius + 42);
+      let blocksCorridor = false;
+      for (let p = 0; p < pathPoints.length; p++) {
+        const dx = pathPoints[p].x - obs.x;
+        const dy = pathPoints[p].y - obs.y;
+        if (dx * dx + dy * dy <= clearRadSq) {
+          blocksCorridor = true;
+          break;
+        }
+      }
+      if (blocksCorridor) {
+        obstacles.splice(i, 1);
+        removedCount++;
+      }
+    }
+
+    if (removedCount === 0) break;
+    unreachable = computeReachable();
+  }
+}
+
 export function generateIslandMap(
   seedInput?: number,
   sizeLevel: MapSizeLevel = 3,
   botCount = 1,
   forcedShape?: IslandShape,
   terrainTemplate: TerrainTemplate = 'random',
-  coverDensity: CoverDensity = 'medium'
+  coverDensity: CoverDensity = 'medium',
+  obstacleSettingsInput?: MapObstacleSettings
 ): MapData {
   const seed = seedInput ?? Math.floor(100000 + Math.random() * 899999);
   const rng = createRng(seed);
@@ -639,7 +999,19 @@ export function generateIslandMap(
     }
   }
 
-  // Build obstacles respecting coverDensity + resolvedTerrain + HQ safety + clear Archipelago fords
+  const resolvedObs: MapObstacleSettings = obstacleSettingsInput
+    ? {
+        rocks: { ...obstacleSettingsInput.rocks },
+        forests: { ...obstacleSettingsInput.forests },
+        rubble: { ...obstacleSettingsInput.rubble },
+        rockStyle: obstacleSettingsInput.rockStyleCustom
+          ? obstacleSettingsInput.rockStyle
+          : getDefaultRockStyleForTerrain(resolvedTerrain),
+        rockStyleCustom: Boolean(obstacleSettingsInput.rockStyleCustom),
+      }
+    : createDefaultObstacleSettings(coverDensity, resolvedTerrain);
+
+  // Build obstacles respecting per-category counts, massif sizes, rock formation style, HQ safety & clear fords
   const obstacles: Obstacle[] = [];
   let obsCounter = 1;
   const hqClearance = sizeLevel === 1 ? 148 : 168;
@@ -660,6 +1032,117 @@ export function generateIslandMap(
     return false;
   };
 
+  const canPlaceObstacleAt = (
+    type: ObstacleType,
+    x: number,
+    y: number,
+    radius: number,
+    minGap: number,
+    ignoreIds?: Set<string>
+  ): boolean => {
+    if (!isOnAnyLandPoly(x, y)) return false;
+    const coastPad = type === 'tree' || type === 'rock' ? radius + 16 : radius + 26;
+    for (let k = 0; k < 6; k++) {
+      const ka = (k / 6) * Math.PI * 2;
+      if (!isOnAnyLandPoly(x + Math.cos(ka) * coastPad, y + Math.sin(ka) * coastPad)) {
+        return false;
+      }
+    }
+    if (bridgeWaypoints.length > 0 && isNearAnyFord(x, y, radius + 115)) {
+      return false;
+    }
+    for (const hq of bestHqs) {
+      if (distance(x, y, hq.x, hq.y) < radius + hqClearance) {
+        return false;
+      }
+    }
+    for (const existing of obstacles) {
+      if (ignoreIds && ignoreIds.has(existing.id)) continue;
+      if (type === 'tree') {
+        if (existing.type === 'boulder' || existing.type === 'plateau') {
+          if (distance(x, y, existing.x, existing.y) < existing.radius + radius + 8) {
+            return false;
+          }
+        } else if (existing.type === 'rock') {
+          if (distance(x, y, existing.x, existing.y) < existing.radius + radius + 4) {
+            return false;
+          }
+        } else if (existing.type === 'tree') {
+          const minCenterSep = Math.max(
+            (existing.radius + radius) * 0.44,
+            existing.radius + radius + minGap
+          );
+          if (distance(x, y, existing.x, existing.y) < minCenterSep) {
+            return false;
+          }
+        }
+      } else if (type === 'rock') {
+        if (existing.type === 'rock') {
+          const minCenterSep = Math.max(
+            (existing.radius + radius) * 0.56,
+            existing.radius + radius + minGap
+          );
+          if (distance(x, y, existing.x, existing.y) < minCenterSep) {
+            return false;
+          }
+        } else if (existing.type !== 'rough') {
+          if (distance(x, y, existing.x, existing.y) < existing.radius + radius + 10) {
+            return false;
+          }
+        }
+      } else if (existing.type === 'plateau' && type !== 'plateau') {
+        if (distance(x, y, existing.x, existing.y) < existing.radius + radius + 14) {
+          return false;
+        }
+      } else if (distance(x, y, existing.x, existing.y) < existing.radius + radius + minGap) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const sampleCandidatePos = (
+    biasMode: 'uniform' | 'center' | 'spine' = 'uniform'
+  ): { x: number; y: number } => {
+    if (biasMode === 'spine') {
+      const along = (rng() - 0.5) * 1.38 * radiusX;
+      const across = (rng() - 0.5) * 0.62 * radiusY;
+      return {
+        x: center.x + Math.cos(mainAngle) * along - Math.sin(mainAngle) * across,
+        y: center.y + Math.sin(mainAngle) * along + Math.cos(mainAngle) * across,
+      };
+    }
+    const a = rng() * Math.PI * 2;
+    const radialMax = biasMode === 'center' ? 0.68 : 0.9;
+    const distFactor = Math.sqrt(rng()) * radialMax;
+    return {
+      x: center.x + Math.cos(a) * radiusX * distFactor,
+      y: center.y + Math.sin(a) * radiusY * distFactor,
+    };
+  };
+
+  const pushObs = (
+    type: ObstacleType,
+    x: number,
+    y: number,
+    radius: number,
+    jaggedness: number,
+    verts: number
+  ): Obstacle => {
+    const obs: Obstacle = {
+      id: `obs_${obsCounter++}`,
+      type,
+      x,
+      y,
+      radius,
+      rotation: rng() * Math.PI * 2,
+      points: makeBlobPolygon(rng, radius, verts, jaggedness),
+      heightLevel: type === 'plateau' ? 1 : 0,
+    };
+    obstacles.push(obs);
+    return obs;
+  };
+
   const tryAddObstacle = (
     type: ObstacleType,
     minR: number,
@@ -668,156 +1151,390 @@ export function generateIslandMap(
     verts: number,
     minGap: number,
     biasMode: 'uniform' | 'center' | 'spine' = 'uniform'
-  ) => {
+  ): Obstacle | null => {
     for (let t = 0; t < 64; t++) {
-      let x = center.x;
-      let y = center.y;
-      if (biasMode === 'spine') {
-        const along = (rng() - 0.5) * 1.35 * radiusX;
-        const across = (rng() - 0.5) * 0.52 * radiusY;
-        x = center.x + Math.cos(mainAngle) * along - Math.sin(mainAngle) * across;
-        y = center.y + Math.sin(mainAngle) * along + Math.cos(mainAngle) * across;
-      } else {
-        const a = rng() * Math.PI * 2;
-        const radialMax = biasMode === 'center' ? 0.65 : 0.89;
-        const distFactor = Math.sqrt(rng()) * radialMax;
-        x = center.x + Math.cos(a) * radiusX * distFactor;
-        y = center.y + Math.sin(a) * radiusY * distFactor;
-      }
+      const pt = sampleCandidatePos(biasMode);
       const radius = minR + rng() * (maxR - minR);
-
-      if (!isOnAnyLandPoly(x, y)) continue;
-      let insideCoast = true;
-      for (let k = 0; k < 6; k++) {
-        const ka = (k / 6) * Math.PI * 2;
-        if (!isOnAnyLandPoly(x + Math.cos(ka) * (radius + 26), y + Math.sin(ka) * (radius + 26))) {
-          insideCoast = false;
-          break;
-        }
-      }
-      if (!insideCoast) continue;
-
-      // Never place blocking terrain inside or near Archipelago ford mouths
-      if (bridgeWaypoints.length > 0 && isNearAnyFord(x, y, radius + 115)) {
-        continue;
-      }
-
-      let tooCloseToHq = false;
-      for (const hq of bestHqs) {
-        if (distance(x, y, hq.x, hq.y) < radius + hqClearance) {
-          tooCloseToHq = true;
-          break;
-        }
-      }
-      if (tooCloseToHq) continue;
-
-      let overlaps = false;
-      for (const existing of obstacles) {
-        if (existing.type === 'plateau' && (type === 'tree' || type === 'rock')) {
-          if (distance(x, y, existing.x, existing.y) < existing.radius + radius + 12) {
-            overlaps = true;
-            break;
-          }
-        } else if (distance(x, y, existing.x, existing.y) < existing.radius + radius + minGap) {
-          overlaps = true;
-          break;
-        }
-      }
-      if (overlaps) continue;
-
-      obstacles.push({
-        id: `obs_${obsCounter++}`,
-        type,
-        x,
-        y,
-        radius,
-        rotation: rng() * Math.PI * 2,
-        points: makeBlobPolygon(rng, radius, verts, jaggedness),
-        heightLevel: type === 'plateau' ? 1 : 0,
-      });
-      return true;
+      if (!canPlaceObstacleAt(type, pt.x, pt.y, radius, minGap)) continue;
+      return pushObs(type, pt.x, pt.y, radius, jaggedness, verts);
     }
-    return false;
+    return null;
   };
 
-  const densityMult = coverDensity === 'low' ? 0.44 : coverDensity === 'high' ? 1.72 : 1.0;
-  const s = cfg.obsScale * densityMult;
+  const largeMapBoost = sizeLevel >= 4 ? 1 + (sizeLevel - 3) * 0.16 : 1.0;
+  const baseScale = cfg.obsScale * largeMapBoost;
 
   const terrainMults =
     resolvedTerrain === 'plains'
-      ? { plateau: 0.42, boulder: 0.24, rough: 0.72, tree: 0.85, rock: 0.24 }
+      ? { plateau: 0.42, boulder: 0.22, rough: 0.72, tree: 0.95, rock: 0.24 }
       : resolvedTerrain === 'cliffs'
-        ? { plateau: 1.45, boulder: 1.8, rough: 1.05, tree: 0.8, rock: 1.85 }
+        ? { plateau: 1.42, boulder: 1.9, rough: 1.05, tree: 0.78, rock: 1.85 }
         : resolvedTerrain === 'ridges'
-          ? { plateau: 1.25, boulder: 1.05, rough: 1.0, tree: 0.9, rock: 1.15 }
+          ? { plateau: 1.28, boulder: 1.5, rough: 1.0, tree: 0.95, rock: 1.2 }
           : resolvedTerrain === 'archipelago'
-            ? { plateau: 0.72, boulder: 0.68, rough: 0.85, tree: 0.9, rock: 0.8 }
+            ? { plateau: 0.72, boulder: 0.72, rough: 0.85, tree: 0.95, rock: 0.8 }
             : { plateau: 1.0, boulder: 1.0, rough: 1.0, tree: 1.0, rock: 1.0 };
 
-  const minFloor = coverDensity === 'low' ? 1 : 3;
-  const plateauCount = Math.max(
-    minFloor,
-    Math.round((4 + Math.floor(rng() * 3)) * s * terrainMults.plateau)
-  );
-  for (let i = 0; i < plateauCount; i++) {
-    tryAddObstacle(
-      'plateau',
-      68,
-      114,
-      0.2,
-      10,
-      46,
-      resolvedTerrain === 'ridges' ? 'spine' : resolvedTerrain === 'cliffs' ? 'center' : 'uniform'
+  const ROCK_SIZE_CFG: Record<
+    ObstacleSizeLevel,
+    { minR: number; maxR: number; gap: number; chainBonus: number; plateauMin: number; plateauMax: number }
+  > = {
+    small: { minR: 17, maxR: 26, gap: 46, chainBonus: 0, plateauMin: 54, plateauMax: 84 },
+    normal: { minR: 25, maxR: 42, gap: 56, chainBonus: 1, plateauMin: 68, plateauMax: 114 },
+    large: { minR: 34, maxR: 52, gap: 60, chainBonus: 3, plateauMin: 84, plateauMax: 138 },
+    giant: { minR: 43, maxR: 64, gap: 64, chainBonus: 5, plateauMin: 98, plateauMax: 162 },
+  };
+  const rockSpec = ROCK_SIZE_CFG[resolvedObs.rocks.size];
+  const rockCountMult = OBSTACLE_COUNT_MULT[resolvedObs.rocks.count];
+
+  if (rockCountMult > 0) {
+    const rockMinFloor = resolvedObs.rocks.count === 'low' ? 1 : 3;
+    const effPlateauMult =
+      resolvedObs.rocks.count === 'max' ? Math.max(1.1, terrainMults.plateau) : terrainMults.plateau;
+    const plateauCount = Math.max(
+      rockMinFloor,
+      Math.round((4 + Math.floor(rng() * 3)) * baseScale * rockCountMult * effPlateauMult)
     );
-  }
+    for (let i = 0; i < plateauCount; i++) {
+      tryAddObstacle(
+        'plateau',
+        rockSpec.plateauMin,
+        rockSpec.plateauMax,
+        0.2,
+        10,
+        50,
+        resolvedTerrain === 'ridges' ? 'spine' : resolvedTerrain === 'cliffs' ? 'center' : 'uniform'
+      );
+    }
 
-  const boulderCount = Math.max(
-    coverDensity === 'low' && resolvedTerrain === 'plains' ? 1 : minFloor,
-    Math.round((9 + Math.floor(rng() * 5)) * s * terrainMults.boulder)
-  );
-  for (let i = 0; i < boulderCount; i++) {
-    tryAddObstacle(
-      'boulder',
-      26,
-      44,
-      0.28,
-      8,
-      30,
-      resolvedTerrain === 'cliffs' ? 'center' : 'uniform'
+    const effBoulderMult =
+      resolvedObs.rocks.count === 'max'
+        ? Math.max(1.2, terrainMults.boulder)
+        : resolvedObs.rocks.count === 'high'
+          ? Math.max(0.55, terrainMults.boulder)
+          : terrainMults.boulder;
+    const maxScaleBonus = resolvedObs.rocks.count === 'max' ? 1.38 : 1.0;
+    const sizeMassBonus =
+      resolvedObs.rocks.size === 'giant' ? 1.24 : resolvedObs.rocks.size === 'large' ? 1.12 : 1.0;
+    const targetBoulders = Math.max(
+      resolvedObs.rocks.count === 'low' && resolvedTerrain === 'plains' ? 1 : rockMinFloor,
+      Math.round(
+        (10 + Math.floor(rng() * 4)) *
+          baseScale *
+          rockCountMult *
+          effBoulderMult *
+          maxScaleBonus *
+          sizeMassBonus
+      )
     );
+
+    const extGap = resolvedObs.rocks.count === 'max' ? Math.max(36, rockSpec.gap - 18) : rockSpec.gap;
+    let placedBoulders = 0;
+    let ridgeAttempts = 0;
+
+    while (placedBoulders < targetBoulders && ridgeAttempts < targetBoulders * 5) {
+      ridgeAttempts++;
+      const styleChoice =
+        resolvedObs.rockStyle === 'mixed'
+          ? ridgeAttempts % 2 === 0
+            ? 'ridges'
+            : 'boulders'
+          : resolvedObs.rockStyle;
+
+      const bias =
+        resolvedObs.rocks.count === 'max'
+          ? ridgeAttempts % 3 === 0 && resolvedTerrain === 'ridges'
+            ? 'spine'
+            : 'uniform'
+          : resolvedTerrain === 'ridges' || styleChoice === 'ridges'
+            ? ridgeAttempts % 2 === 0
+              ? 'spine'
+              : 'uniform'
+            : resolvedTerrain === 'cliffs'
+              ? 'center'
+              : 'uniform';
+
+      const anchor = tryAddObstacle(
+        'boulder',
+        rockSpec.minR * 1.05,
+        rockSpec.maxR,
+        0.28,
+        8,
+        extGap,
+        bias
+      );
+      if (!anchor) break;
+      placedBoulders++;
+
+      if (placedBoulders >= targetBoulders || targetBoulders <= 2) continue;
+
+      const minChain =
+        styleChoice === 'ridges'
+          ? 3 + Math.floor(rockSpec.chainBonus * 0.65)
+          : styleChoice === 'boulders'
+            ? 1
+            : 2;
+      const maxChain =
+        styleChoice === 'ridges'
+          ? 5 + rockSpec.chainBonus
+          : styleChoice === 'boulders'
+            ? 2 + Math.floor(rockSpec.chainBonus * 0.4)
+            : 3 + rockSpec.chainBonus;
+
+      const chainIds = new Set<string>([anchor.id]);
+      const chainTarget = Math.min(
+        targetBoulders - placedBoulders,
+        Math.max(0, minChain - 1 + Math.floor(rng() * Math.max(1, maxChain - minChain + 1)))
+      );
+
+      let prev = anchor;
+      let chainDir =
+        styleChoice === 'ridges' && resolvedTerrain === 'ridges'
+          ? mainAngle + (rng() - 0.5) * 0.95
+          : rng() * Math.PI * 2;
+
+      for (let step = 0; step < chainTarget; step++) {
+        let added = false;
+        for (let retry = 0; retry < 12; retry++) {
+          const nextR = rockSpec.minR + rng() * (rockSpec.maxR - rockSpec.minR);
+          const turnSpread = styleChoice === 'ridges' ? 0.44 : 1.05;
+          const stepAng = chainDir + (rng() - 0.5) * turnSpread;
+          const stepFactor = styleChoice === 'ridges' ? 0.54 + rng() * 0.14 : 0.72 + rng() * 0.18;
+          const stepDist = (prev.radius + nextR) * stepFactor;
+          const nx = prev.x + Math.cos(stepAng) * stepDist;
+          const ny = prev.y + Math.sin(stepAng) * stepDist;
+          if (!canPlaceObstacleAt('boulder', nx, ny, nextR, extGap, chainIds)) continue;
+          const nextObs = pushObs('boulder', nx, ny, nextR, 0.28, 8);
+          chainIds.add(nextObs.id);
+          prev = nextObs;
+          chainDir = stepAng;
+          placedBoulders++;
+          added = true;
+          break;
+        }
+        if (!added) break;
+      }
+    }
   }
 
-  const roughCount = Math.max(
-    minFloor,
-    Math.round((6 + Math.floor(rng() * 4)) * s * terrainMults.rough)
-  );
-  for (let i = 0; i < roughCount; i++) {
-    tryAddObstacle('rough', 46, 78, 0.24, 9, 22);
-  }
+  const RUBBLE_SIZE_CFG: Record<
+    ObstacleSizeLevel,
+    {
+      minR: number;
+      maxR: number;
+      clusterMin: number;
+      clusterMax: number;
+      roughMin: number;
+      roughMax: number;
+      gap: number;
+    }
+  > = {
+    small: { minR: 12, maxR: 19, clusterMin: 1, clusterMax: 2, roughMin: 30, roughMax: 48, gap: 18 },
+    normal: { minR: 16, maxR: 27, clusterMin: 1, clusterMax: 3, roughMin: 46, roughMax: 78, gap: 14 },
+    large: { minR: 23, maxR: 35, clusterMin: 3, clusterMax: 5, roughMin: 62, roughMax: 100, gap: 6 },
+    giant: { minR: 29, maxR: 44, clusterMin: 5, clusterMax: 9, roughMin: 78, roughMax: 128, gap: -2 },
+  };
+  const rubbleSpec = RUBBLE_SIZE_CFG[resolvedObs.rubble.size];
+  const rubbleCountMult = OBSTACLE_COUNT_MULT[resolvedObs.rubble.count];
 
-  const treeCount = Math.max(
-    minFloor + 1,
-    Math.round((15 + Math.floor(rng() * 7)) * s * terrainMults.tree)
-  );
-  for (let i = 0; i < treeCount; i++) {
-    tryAddObstacle('tree', 21, 36, 0.22, 7, 15);
-  }
-
-  const rockCount = Math.max(
-    coverDensity === 'low' && resolvedTerrain === 'plains' ? 1 : minFloor,
-    Math.round((14 + Math.floor(rng() * 7)) * s * terrainMults.rock)
-  );
-  for (let i = 0; i < rockCount; i++) {
-    tryAddObstacle(
-      'rock',
-      16,
-      27,
-      0.3,
-      6,
-      16,
-      resolvedTerrain === 'cliffs' ? 'center' : 'uniform'
+  if (rubbleCountMult > 0) {
+    const rubbleFloor = resolvedObs.rubble.count === 'low' ? 1 : 3;
+    const effRoughMult =
+      resolvedObs.rubble.count === 'max' ? Math.max(1.15, terrainMults.rough) : terrainMults.rough;
+    const roughCount = Math.max(
+      rubbleFloor,
+      Math.round((6 + Math.floor(rng() * 4)) * baseScale * rubbleCountMult * effRoughMult)
     );
+    for (let i = 0; i < roughCount; i++) {
+      tryAddObstacle('rough', rubbleSpec.roughMin, rubbleSpec.roughMax, 0.24, 9, 20);
+    }
+
+    const effRockMult =
+      resolvedObs.rubble.count === 'max'
+        ? Math.max(1.2, terrainMults.rock)
+        : resolvedObs.rubble.count === 'high'
+          ? Math.max(0.55, terrainMults.rock)
+          : terrainMults.rock;
+    const sizeRockBonus =
+      resolvedObs.rubble.size === 'giant' ? 1.55 : resolvedObs.rubble.size === 'large' ? 1.25 : 1.0;
+    const targetRocks = Math.max(
+      resolvedObs.rubble.count === 'low' && resolvedTerrain === 'plains' ? 1 : rubbleFloor,
+      Math.round((14 + Math.floor(rng() * 7)) * baseScale * rubbleCountMult * effRockMult * sizeRockBonus)
+    );
+
+    let placedRocks = 0;
+    let rubbleAttempts = 0;
+    while (placedRocks < targetRocks && rubbleAttempts < targetRocks * 4) {
+      rubbleAttempts++;
+      const seedRock = tryAddObstacle(
+        'rock',
+        rubbleSpec.minR,
+        rubbleSpec.maxR,
+        0.3,
+        6,
+        rubbleSpec.gap,
+        resolvedTerrain === 'cliffs' ? 'center' : 'uniform'
+      );
+      if (!seedRock) break;
+      placedRocks++;
+
+      const clusterIds = new Set<string>([seedRock.id]);
+      const clusterNodes: Obstacle[] = [seedRock];
+      const desiredExtra = Math.min(
+        targetRocks - placedRocks,
+        rubbleSpec.clusterMin -
+          1 +
+          Math.floor(rng() * Math.max(1, rubbleSpec.clusterMax - rubbleSpec.clusterMin + 1))
+      );
+
+      for (let c = 0; c < desiredExtra; c++) {
+        for (let retry = 0; retry < 10; retry++) {
+          const host = clusterNodes[Math.floor(rng() * clusterNodes.length)];
+          const childR = rubbleSpec.minR + rng() * (rubbleSpec.maxR - rubbleSpec.minR);
+          const ang = rng() * Math.PI * 2;
+          const dist = (host.radius + childR) * (0.68 + rng() * 0.28);
+          const rx = host.x + Math.cos(ang) * dist;
+          const ry = host.y + Math.sin(ang) * dist;
+          let tooPacked = false;
+          for (const ex of clusterNodes) {
+            if (distance(rx, ry, ex.x, ex.y) < (ex.radius + childR) * 0.56) {
+              tooPacked = true;
+              break;
+            }
+          }
+          if (tooPacked) continue;
+          if (!canPlaceObstacleAt('rock', rx, ry, childR, rubbleSpec.gap, clusterIds)) continue;
+          const child = pushObs('rock', rx, ry, childR, 0.3, 6);
+          clusterIds.add(child.id);
+          clusterNodes.push(child);
+          placedRocks++;
+          break;
+        }
+      }
+    }
   }
+
+  // Build dense, layered overlapping forest massifs (scalable from small copses to island-blanketing woods)
+  const FOREST_SIZE_CFG: Record<
+    ObstacleSizeLevel,
+    { minR: number; maxR: number; minGrove: number; maxGrove: number; gap: number; areaBoost: number }
+  > = {
+    small: { minR: 18, maxR: 26, minGrove: 2, maxGrove: 4, gap: 24, areaBoost: 0.9 },
+    normal: { minR: 25, maxR: 40, minGrove: 4, maxGrove: 7, gap: 16, areaBoost: 1.0 },
+    large: { minR: 34, maxR: 50, minGrove: 8, maxGrove: 14, gap: -4, areaBoost: 1.28 },
+    giant: { minR: 42, maxR: 62, minGrove: 14, maxGrove: 26, gap: -14, areaBoost: 1.62 },
+  };
+  const forestSpec = FOREST_SIZE_CFG[resolvedObs.forests.size];
+  const forestCountMult = OBSTACLE_COUNT_MULT[resolvedObs.forests.count];
+
+  if (forestCountMult > 0) {
+    const effTreeMult =
+      resolvedObs.forests.count === 'max'
+        ? Math.max(1.15, terrainMults.tree)
+        : terrainMults.tree;
+    const baseTrees = Math.round(
+      (22 + Math.floor(rng() * 8)) *
+        baseScale *
+        forestCountMult *
+        effTreeMult *
+        forestSpec.areaBoost
+    );
+    const maxCoverCap =
+      resolvedObs.forests.count === 'max'
+        ? Math.min(
+            520,
+            Math.max(
+              baseTrees,
+              Math.round((radiusX * radiusY) / (resolvedObs.forests.size === 'giant' ? 4200 : 3500))
+            )
+          )
+        : baseTrees;
+    const targetTrees = Math.max(resolvedObs.forests.count === 'low' ? 4 : 10, maxCoverCap);
+
+    // Pre-build a jittered spatial grid of seed anchors when forest density is high/max for full-island coverage
+    const gridAnchors: Vec2[] = [];
+    if (resolvedObs.forests.count === 'high' || resolvedObs.forests.count === 'max') {
+      const step = resolvedObs.forests.size === 'giant' ? 145 : 115;
+      for (let gx = center.x - radiusX * 0.92; gx <= center.x + radiusX * 0.92; gx += step) {
+        for (let gy = center.y - radiusY * 0.92; gy <= center.y + radiusY * 0.92; gy += step) {
+          gridAnchors.push({
+            x: gx + (rng() - 0.5) * step * 0.72,
+            y: gy + (rng() - 0.5) * step * 0.72,
+          });
+        }
+      }
+      // Fisher-Yates shuffle deterministically
+      for (let i = gridAnchors.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        const tmp = gridAnchors[i];
+        gridAnchors[i] = gridAnchors[j];
+        gridAnchors[j] = tmp;
+      }
+    }
+
+    let placedTrees = 0;
+    let groveAttempts = 0;
+    let gridCursor = 0;
+
+    while (placedTrees < targetTrees && groveAttempts < targetTrees * 3) {
+      groveAttempts++;
+      let seedTree: Obstacle | null = null;
+      while (gridCursor < gridAnchors.length && !seedTree) {
+        const pt = gridAnchors[gridCursor++];
+        const r = forestSpec.minR + rng() * (forestSpec.maxR - forestSpec.minR);
+        if (canPlaceObstacleAt('tree', pt.x, pt.y, r, forestSpec.gap)) {
+          seedTree = pushObs('tree', pt.x, pt.y, r, 0.22, 8);
+        }
+      }
+      if (!seedTree) {
+        seedTree = tryAddObstacle('tree', forestSpec.minR, forestSpec.maxR, 0.22, 8, forestSpec.gap);
+      }
+      if (!seedTree) break;
+      placedTrees++;
+
+      const groveIds = new Set<string>([seedTree.id]);
+      const groveNodes: Obstacle[] = [seedTree];
+      const desiredExtra = Math.min(
+        targetTrees - placedTrees,
+        forestSpec.minGrove -
+          1 +
+          Math.floor(rng() * Math.max(1, forestSpec.maxGrove - forestSpec.minGrove + 1))
+      );
+
+      for (let g = 0; g < desiredExtra; g++) {
+        let added = false;
+        for (let retry = 0; retry < 16; retry++) {
+          const host = groveNodes[Math.floor(rng() * groveNodes.length)];
+          const childR = forestSpec.minR + rng() * (forestSpec.maxR - forestSpec.minR);
+          const ang = rng() * Math.PI * 2;
+          const dist = (host.radius + childR) * (0.46 + rng() * 0.28);
+          const gx = host.x + Math.cos(ang) * dist;
+          const gy = host.y + Math.sin(ang) * dist;
+
+          let tooPacked = false;
+          for (const existingGrove of groveNodes) {
+            if (distance(gx, gy, existingGrove.x, existingGrove.y) < (existingGrove.radius + childR) * 0.42) {
+              tooPacked = true;
+              break;
+            }
+          }
+          if (tooPacked) continue;
+          if (!canPlaceObstacleAt('tree', gx, gy, childR, forestSpec.gap, groveIds)) continue;
+
+          const child = pushObs('tree', gx, gy, childR, 0.22, 8);
+          groveIds.add(child.id);
+          groveNodes.push(child);
+          placedTrees++;
+          added = true;
+          break;
+        }
+        if (!added) continue;
+      }
+    }
+  }
+
+  // Verify and carve navigable land passes between all HQs under any rock density/style
+  carveGuaranteedHqPasses(obstacles, bestHqs, landPolygons, fordPolygons, width, height);
 
   return {
     seed,
@@ -826,6 +1543,7 @@ export function generateIslandMap(
     terrainTemplate,
     resolvedTerrain,
     coverDensity,
+    obstacleSettings: resolvedObs,
     width,
     height,
     islandPolygon,

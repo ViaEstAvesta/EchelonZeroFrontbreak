@@ -1,13 +1,31 @@
+import { canUnitBoardTransport, scoreAirTargetForSpec } from './aircraftSystems';
+import {
+  canBuildUnderFactionLimit,
+  canSiloFireAt,
+  computeFactionExtractorIncome,
+} from './buildingSystems';
 import { BUILDING_SPECS, DAMAGE_MATRIX, ECONOMY_TIERS, UNIT_SPECS } from './catalog';
 import {
   advanceEconomy,
   areFactionsHostile,
   canPlaceBuilding,
-  canTargetDomain,
+  canUnitTargetSpec,
   computeFormationPositions,
   upgradeEconomy,
 } from './combat';
+import {
+  applyHqFinalSelection,
+  canSelectHqBranch,
+  canSelectHqFinal,
+  getHqCombatProfile,
+} from './hqTree';
 import { distance, isPointOnIsland } from './mapGen';
+import {
+  collectStealthRevealSources,
+  isUnitStealthedFromFaction,
+  StealthRevealSource,
+} from './proxy';
+import { makeDefaultHostilityChecker } from './territory';
 import {
   BattleMode,
   BotConfig,
@@ -19,8 +37,11 @@ import {
   FactionId,
   FormationType,
   Headquarter,
+  HqBranchId,
+  HqFinalId,
   HudNoticeTone,
   MapData,
+  ProxyZone,
   TacticalAreaRect,
   TacticalPingKind,
   TeamId,
@@ -88,6 +109,14 @@ export interface AiCallbacks {
   orderDockDepot: (vehicle: Unit, depot: Building) => void;
   orderPatrol?: (units: Unit[], route: Vec2[]) => void;
   onTeamRadio?: (faction: FactionId, message: string, tone?: HudNoticeTone) => void;
+  selectHqBranch?: (hq: Headquarter, branch: HqBranchId) => void;
+  selectHqFinal?: (hq: Headquarter, final: HqFinalId) => void;
+  deployProxy?: (unit: Unit, targetPos: Vec2) => void;
+  fireOrbitalScan?: (hq: Headquarter, targetPos: Vec2) => void;
+  fireTacticalMissile?: (hq: Headquarter, targetPos: Vec2) => void;
+  toggleHowitzerDeploy?: (unit: Unit) => void;
+  fireSiloMissile?: (silo: Building, targetPos: Vec2) => boolean;
+  fireNukeSilo?: (silo: Building, targetPos: Vec2) => boolean;
 }
 
 export interface RivalProfile {
@@ -310,18 +339,37 @@ function getUnitValue(u: Unit): number {
   return spec.cost * hpFactor;
 }
 
+function isArtilleryUnitId(id: UnitId): boolean {
+  return (
+    id === 'veh_mortar' ||
+    id === 'veh_spg' ||
+    id === 'veh_howitzer' ||
+    id === 'veh_mlrs' ||
+    id === 'veh_tos'
+  );
+}
+
 function buildRivalProfiles(
   bot: BotCommander,
   myHq: Headquarter,
   rivalHqs: Headquarter[],
   units: Unit[],
   buildings: Building[],
-  hostility?: Record<string, Record<string, number>>
+  hostility?: Record<string, Record<string, number>>,
+  battleMode: BattleMode = 'ffa',
+  teamMap: Partial<Record<FactionId, TeamId>> = {},
+  revealSources: StealthRevealSource[] = []
 ): RivalProfile[] {
+  const isAllyFn = (a: FactionId, b: FactionId) =>
+    !areFactionsHostile(a, b, battleMode, teamMap);
   const profiles: RivalProfile[] = [];
   for (const hq of rivalHqs) {
     const rUnits = units.filter(
-      (u) => u.faction === hq.faction && u.hp > 0 && !u.boardedInId
+      (u) =>
+        u.faction === hq.faction &&
+        u.hp > 0 &&
+        !u.boardedInId &&
+        !isUnitStealthedFromFaction(u, bot.faction, isAllyFn, revealSources)
     );
     const rBuildings = buildings.filter(
       (b) => b.faction === hq.faction && b.hp > 0 && !b.isRuin
@@ -349,7 +397,7 @@ function buildRivalProfiles(
       else if (spec.armorClass === 'heavy') heavyValue += val;
       if (spec.category === 'air') airValue += val;
       if (spec.damageType === 'aa') aaValue += val;
-      if (u.specId === 'veh_siege_tank' || u.specId === 'air_bomber') {
+      if (isArtilleryUnitId(u.specId) || u.specId === 'air_bomber') {
         siegeValue += val;
         splashCount++;
       } else if (spec.splashRadius >= 24) {
@@ -374,9 +422,9 @@ function buildRivalProfiles(
     );
 
     const bunkersAndTrenches = rBuildings.filter(
-      (b) => b.type === 'bunker' || b.type === 'trench'
+      (b) => b.type === 'bunker' || b.type === 'pillbox' || b.type === 'at_turret'
     ).length;
-    const aaTurrets = rBuildings.filter((b) => b.type === 'aa_turret').length;
+    const aaTurrets = rBuildings.filter((b) => b.type === 'sam_turret').length;
     const depots = rBuildings.filter((b) => b.type === 'repair_depot').length;
 
     const recentDamageToMe = hostility?.[bot.faction]?.[hq.faction] ?? 0;
@@ -501,11 +549,14 @@ export function updateBotCommanders(
   hostility?: Record<string, Record<string, number>>,
   battleMode: BattleMode = 'ffa',
   teamMap: Partial<Record<FactionId, TeamId>> = {},
-  economySpeed = 1
+  economySpeed = 1,
+  proxyZones: ProxyZone[] = []
 ) {
   const livingHqs = hqs.filter((h) => !h.destroyed);
   if (battleMode === 'ffa' && livingHqs.length <= 1) return;
   const isObserverMatch = !hqs.some((h) => h.faction === 'player');
+  const isHostileFn = makeDefaultHostilityChecker(battleMode, teamMap);
+  const revealSources = collectStealthRevealSources(units, hqs, buildings, []);
 
   for (const bot of bots) {
     const myHq = hqs.find((h) => h.faction === bot.faction);
@@ -526,8 +577,11 @@ export function updateBotCommanders(
       bot.activePingOrder = null;
     }
 
-    // Fair income multiplier per difficulty and participant economy tempo
-    const baseIncome = ECONOMY_TIERS[bot.economy.econLevel].income;
+    // Fair income multiplier per difficulty and participant economy tempo + HQ Command Industry + Extractors
+    const hqProfile = getHqCombatProfile(myHq);
+    const extractorIncome = computeFactionExtractorIncome(buildings, bot.faction);
+    const baseIncome =
+      ECONOMY_TIERS[bot.economy.econLevel].income + hqProfile.incomeBonusBase + extractorIncome;
     const botEconSpeed = bot.economySpeed ?? economySpeed;
     bot.economy.incomePerSec = baseIncome * params.incomeMult * botEconSpeed;
     bot.economy = advanceEconomy(bot.economy, dt);
@@ -545,9 +599,23 @@ export function updateBotCommanders(
       (b) => b.faction === bot.faction && b.hp > 0 && !b.isRuin
     );
 
-    const profiles = buildRivalProfiles(bot, myHq, rivalHqs, units, buildings, hostility);
+    const profiles = buildRivalProfiles(
+      bot,
+      myHq,
+      rivalHqs,
+      units,
+      buildings,
+      hostility,
+      battleMode,
+      teamMap,
+      revealSources
+    );
     const mySiegeCapable = myActiveUnits.filter(
-      (u) => u.specId === 'veh_siege_tank' || u.specId === 'air_bomber' || u.specId === 'inf_sapper'
+      (u) =>
+        isArtilleryUnitId(u.specId) ||
+        u.specId === 'air_bomber' ||
+        u.specId === 'inf_saboteur' ||
+        u.specId === 'inf_flamer'
     ).length;
 
     const primaryRival = selectPrimaryRival(bot, profiles, mySiegeCapable);
@@ -582,10 +650,13 @@ export function updateBotCommanders(
       (u) => distance(u.x, u.y, myHq.x, myHq.y) < 560 && !UNIT_SPECS[u.specId].canRepair
     );
     const myDefenseBuildingsBonus = myBuildings.reduce((s, b) => {
-      if (b.type === 'bunker') return s + 42 + b.garrisonIds.length * 16;
-      if (b.type === 'aa_turret') return s + 28;
-      if (b.type === 'trench') return s + 18 + b.garrisonIds.length * 12;
-      return s + 6;
+      if (b.type === 'bunker') return s + 44 + b.garrisonIds.length * 16;
+      if (b.type === 'sam_turret') return s + 36;
+      if (b.type === 'at_turret') return s + 32;
+      if (b.type === 'pillbox') return s + 24;
+      if (b.type === 'artillery_pos') return s + 28;
+      if (b.type === 'pro_station') return s + 22;
+      return s + 8;
     }, 0);
     const myHomeDefensePower =
       myHomeDefenders.reduce((s, u) => s + getUnitValue(u), 0) + myDefenseBuildingsBonus;
@@ -661,6 +732,9 @@ export function updateBotCommanders(
       if (params.usesAirRaids) {
         runAirStrikeMicro(bot, myActiveUnits, profiles, primaryRival, cb);
       }
+      if (bot.difficulty !== 'easy') {
+        runStage1SpecialtyMicro(bot, myActiveUnits, myBuildings, myHq, primaryRival, threatsNearHq, hqs, isHostileFn, proxyZones, cb);
+      }
     }
 
     // 2. Strategic Think Cycle: Econ, Savings Planner, Construction, Recruitment
@@ -719,6 +793,62 @@ export function updateBotCommanders(
         }
       }
 
+      // 2a-bis. HQ Roof Specialization Tree & Active HQ Strikes
+      if (myHq.econLevel >= 2 && !myHq.hqBranch) {
+        let chosenBranch: HqBranchId = 'bastion';
+        if (totalEnemyAir >= 35 || emergencyDefense || myHq.hp < myHq.maxHp * 0.85) {
+          chosenBranch = 'bastion';
+        } else if (bot.doctrine === 'engineer' || bot.doctrine === 'air') {
+          chosenBranch = 'command';
+        } else if (
+          bot.doctrine === 'assault' ||
+          totalEnemyBunkers >= 2 ||
+          totalEnemyInfantry >= 45
+        ) {
+          chosenBranch = 'barrage';
+        } else {
+          chosenBranch = bot.index % 3 === 0 ? 'bastion' : bot.index % 3 === 1 ? 'barrage' : 'command';
+        }
+        if (canSelectHqBranch(myHq, chosenBranch)) {
+          if (cb.selectHqBranch) cb.selectHqBranch(myHq, chosenBranch);
+          else myHq.hqBranch = chosenBranch;
+        }
+      }
+      if (myHq.econLevel >= 4 && myHq.hqBranch && !myHq.hqFinal) {
+        let chosenFinal: HqFinalId =
+          myHq.hqBranch === 'bastion'
+            ? totalEnemyAir >= 30 || totalEnemySplash >= 2
+              ? 'bastion_aegis'
+              : 'bastion_citadel'
+            : myHq.hqBranch === 'barrage'
+              ? bot.difficulty === 'extreme' || primaryRival.bunkersAndTrenches >= 2
+                ? 'barrage_tactical'
+                : 'barrage_salvo'
+              : bot.difficulty === 'hard' || bot.difficulty === 'extreme'
+                ? 'command_orbital'
+                : 'command_industry';
+        if (canSelectHqFinal(myHq, chosenFinal)) {
+          if (cb.selectHqFinal) cb.selectHqFinal(myHq, chosenFinal);
+          else applyHqFinalSelection(myHq, chosenFinal);
+        }
+      }
+      if ((myHq.specialCooldown ?? 0) <= 0 && bot.difficulty !== 'easy') {
+        if (myHq.hqFinal === 'barrage_tactical' && cb.fireTacticalMissile) {
+          const highTarget =
+            threatsNearHq[0] ??
+            primaryRival.units.find((u) => UNIT_SPECS[u.specId].cost >= 80) ??
+            primaryRival.hq;
+          if (highTarget) {
+            cb.fireTacticalMissile(myHq, { x: highTarget.x, y: highTarget.y });
+          }
+        } else if (myHq.hqFinal === 'command_orbital' && cb.fireOrbitalScan) {
+          const scanTarget = threatsNearHq[0] ?? primaryRival.units[0] ?? primaryRival.hq;
+          if (scanTarget) {
+            cb.fireOrbitalScan(myHq, { x: scanTarget.x, y: scanTarget.y });
+          }
+        }
+      }
+
       // 2b. Tactical Fortification Construction
       if (
         bot.buildTimer <= 0 &&
@@ -743,7 +873,9 @@ export function updateBotCommanders(
               myHq,
               targetHq,
               map,
-              buildings
+              buildings,
+              hqs,
+              isHostileFn
             );
             if (spot) {
               const placed = cb.placeBuilding(bType, spot.x, spot.y, bot.faction);
@@ -756,7 +888,12 @@ export function updateBotCommanders(
           } else if (
             params.usesSavingsQueue &&
             !emergencyDefense &&
-            (bType === 'bunker' || bType === 'repair_depot' || (bType === 'aa_turret' && totalEnemyAir >= 36))
+            (bType === 'bunker' ||
+              bType === 'repair_depot' ||
+              bType === 'extractor' ||
+              bType === 'missile_silo' ||
+              bType === 'nuke_silo' ||
+              (bType === 'sam_turret' && totalEnemyAir >= 36))
           ) {
             bot.plannedGoal = {
               kind: 'building',
@@ -780,6 +917,7 @@ export function updateBotCommanders(
           } else {
             desiredId = pickDesiredUnit(
               bot,
+              myHq,
               myUnits,
               primaryRival,
               totalEnemyAir,
@@ -819,7 +957,7 @@ export function updateBotCommanders(
                 const openFort = myBuildings.find(
                   (b) =>
                     b.hp > 0 &&
-                    (b.type === 'bunker' || b.type === 'trench') &&
+                    b.type === 'bunker' &&
                     BUILDING_SPECS[b.type].garrisonCapacity > b.garrisonIds.length
                 );
                 const garrisonChance =
@@ -837,6 +975,7 @@ export function updateBotCommanders(
             // Immediate emergency spawn with whatever gold we have right now!
             const emergencyUnit = pickImmediateEmergencyCounter(
               bot.economy.gold,
+              bot.economy.econLevel,
               threatsNearHq
             );
             if (emergencyUnit) {
@@ -1008,13 +1147,18 @@ export function updateBotCommanders(
 
 function assignInitialUnitRole(u: Unit) {
   const spec = UNIT_SPECS[u.specId];
-  if (spec.canRepair) {
+  if (spec.canRepair || u.specId === 'inf_medic') {
     u.aiRole = 'repair';
   } else if (spec.category === 'air' && spec.subType !== 'transport_heli') {
     u.aiRole = 'air_raid';
   } else if (spec.armorClass === 'heavy' || spec.subType === 'apc') {
     u.aiRole = 'vanguard';
-  } else if (u.specId === 'veh_scout_car' || u.specId === 'veh_light_tank') {
+  } else if (
+    u.specId === 'veh_armored_car' ||
+    u.specId === 'veh_light_tank' ||
+    u.specId === 'inf_saboteur' ||
+    u.specId === 'inf_scout'
+  ) {
     u.aiRole = 'flank';
   } else {
     u.aiRole = 'support';
@@ -1125,23 +1269,32 @@ function executeOffensiveWave(
   }
 }
 
-function pickImmediateEmergencyCounter(gold: number, threats: Unit[]): UnitId | null {
+function pickImmediateEmergencyCounter(
+  gold: number,
+  econLevel: EconLevel,
+  threats: Unit[]
+): UnitId | null {
   const hasHeavy = threats.some((t) => UNIT_SPECS[t.specId].armorClass === 'heavy');
   const hasLight = threats.some((t) => UNIT_SPECS[t.specId].armorClass === 'light');
   const hasAir = threats.some((t) => UNIT_SPECS[t.specId].category === 'air');
 
-  if (hasAir && gold >= UNIT_SPECS.veh_aa_truck.cost) return 'veh_aa_truck';
-  if (hasAir && gold >= UNIT_SPECS.inf_aa.cost) return 'inf_aa';
-  if ((hasHeavy || hasLight) && gold >= UNIT_SPECS.veh_light_tank.cost) return 'veh_light_tank';
-  if ((hasHeavy || hasLight) && gold >= UNIT_SPECS.inf_at.cost) return 'inf_at';
-  if (gold >= UNIT_SPECS.inf_sapper.cost && threats.length >= 3) return 'inf_sapper';
-  if (gold >= UNIT_SPECS.inf_mg.cost) return 'inf_mg';
-  if (gold >= UNIT_SPECS.inf_rifleman.cost) return 'inf_rifleman';
+  const canBuy = (id: UnitId) =>
+    (UNIT_SPECS[id].requiredEconLevel ?? 0) <= econLevel && gold >= UNIT_SPECS[id].cost;
+
+  if (hasAir && canBuy('veh_sam')) return 'veh_sam';
+  if (hasAir && canBuy('inf_manpads')) return 'inf_manpads';
+  if ((hasHeavy || hasLight) && canBuy('veh_light_tank')) return 'veh_light_tank';
+  if ((hasHeavy || hasLight) && canBuy('inf_atgm')) return 'inf_atgm';
+  if ((hasHeavy || hasLight) && canBuy('inf_rpg')) return 'inf_rpg';
+  if (threats.length >= 3 && canBuy('inf_mg')) return 'inf_mg';
+  if (canBuy('inf_specops')) return 'inf_specops';
+  if (canBuy('inf_scout')) return 'inf_scout';
   return null;
 }
 
 function pickDesiredUnit(
   bot: BotCommander,
+  myHq: Headquarter,
   myUnits: Unit[],
   primaryRival: RivalProfile,
   totalEnemyAir: number,
@@ -1152,34 +1305,38 @@ function pickDesiredUnit(
   emergencyDefense: boolean
 ): UnitId {
   const diff = bot.difficulty;
+  const econLvl = bot.economy.econLevel;
 
-  // Easy AI: purely naive Tier-1 recruitment without matrix counters or saving
+  // Easy AI: purely naive Tier-0/1 recruitment without matrix counters or saving
   if (diff === 'easy') {
-    const easyPool: UnitId[] =
+    const easyRaw: UnitId[] =
       bot.doctrine === 'armor'
-        ? ['inf_rifleman', 'veh_scout_car', 'inf_mg']
-        : bot.doctrine === 'air'
-          ? ['inf_rifleman', 'inf_mg', 'air_light_heli']
-          : ['inf_rifleman', 'inf_mg', 'inf_rifleman'];
+        ? ['inf_scout', 'inf_specops', 'veh_armored_car']
+        : bot.doctrine === 'air' && econLvl >= 1
+          ? ['inf_specops', 'inf_mg', 'air_light_heli']
+          : ['inf_scout', 'inf_specops', 'inf_mg'];
+    const easyPool = easyRaw.filter((id) => (UNIT_SPECS[id].requiredEconLevel ?? 0) <= econLvl);
     const affordable = easyPool.filter((id) => bot.economy.gold >= UNIT_SPECS[id].cost);
     if (affordable.length > 0) {
       return affordable[Math.floor(Math.random() * affordable.length)];
     }
-    return 'inf_rifleman';
+    return 'inf_specops';
   }
 
   // Active emergency defense: prioritize best affordable counter right away
   if (emergencyDefense) {
-    const immediate = pickImmediateEmergencyCounter(bot.economy.gold, threatsNearHq);
+    const immediate = pickImmediateEmergencyCounter(bot.economy.gold, econLvl, threatsNearHq);
     if (immediate) return immediate;
   }
 
-  // Score every unit pragmatically using DAMAGE_MATRIX + battlefield telemetry
+  // Score every unlocked unit pragmatically using DAMAGE_MATRIX + battlefield telemetry
   const myCounts: Partial<Record<UnitId, number>> = {};
   let myHeavyCount = 0;
   let myAaCount = 0;
   let mySiegeCount = 0;
   let mySapperCount = 0;
+  let myMedicCount = 0;
+  let mySignalerCount = 0;
   let myVehicleCount = 0;
   let myAirCount = 0;
 
@@ -1188,8 +1345,10 @@ function pickDesiredUnit(
     const spec = UNIT_SPECS[u.specId];
     if (spec.armorClass === 'heavy') myHeavyCount++;
     if (spec.damageType === 'aa') myAaCount++;
-    if (u.specId === 'veh_siege_tank' || u.specId === 'air_bomber') mySiegeCount++;
+    if (isArtilleryUnitId(u.specId) || u.specId === 'air_bomber') mySiegeCount++;
     if (spec.canRepair) mySapperCount++;
+    if (u.specId === 'inf_medic') myMedicCount++;
+    if (spec.isSignaler) mySignalerCount++;
     if (spec.category === 'vehicle') myVehicleCount++;
     if (spec.category === 'air') myAirCount++;
   }
@@ -1201,135 +1360,221 @@ function pickDesiredUnit(
   const heavyShare = primaryRival.heavyValue / rivalTotalArmy;
   const airShare = primaryRival.airValue / rivalTotalArmy;
 
-  const candidatePool: UnitId[] =
+  const rawPool: UnitId[] =
     diff === 'medium'
       ? [
-          'inf_rifleman',
+          'inf_scout',
+          'inf_specops',
           'inf_mg',
-          'inf_at',
+          'inf_rpg',
           'inf_sniper',
-          'inf_aa',
-          'veh_scout_car',
-          'veh_wheeled_apc',
-          'veh_light_tank',
-          'veh_medium_tank',
-          'air_light_heli',
-          'air_recon_jet',
-        ]
-      : [
-          'inf_mg',
-          'inf_at',
-          'inf_sniper',
-          'inf_aa',
-          'inf_sapper',
-          'veh_aa_truck',
+          'inf_medic',
+          'inf_manpads',
+          'veh_armored_car',
+          'veh_apc',
           'veh_ifv',
           'veh_light_tank',
-          'veh_medium_tank',
+          'veh_mortar',
+          'air_light_heli',
+          'air_attack_heli',
+          'air_fighter',
+          'air_awacs',
+        ]
+      : [
+          'inf_scout',
+          'inf_specops',
+          'inf_mg',
+          'inf_rpg',
+          'inf_sniper',
+          'inf_flamer',
+          'inf_medic',
+          'inf_engineer',
+          'inf_manpads',
+          'inf_radio',
+          'inf_atgm',
+          'inf_saboteur',
+          'veh_armored_car',
+          'veh_apc',
+          'veh_ifv',
+          'veh_light_tank',
+          'veh_sam',
           'veh_heavy_tank',
-          'veh_siege_tank',
+          'veh_mortar',
+          'veh_command',
+          'veh_spg',
+          'veh_howitzer',
+          'veh_mlrs',
+          'veh_tos',
+          'air_transport_heli',
+          'air_light_heli',
+          'air_attack_heli',
           'air_fighter',
           'air_attacker',
           'air_bomber',
-          'air_at_heli',
-          'air_heavy_heli',
-          'air_transport_heli',
+          'air_awacs',
+          'air_ew',
+          'air_dropship',
+          'air_interceptor',
+          'air_gunship',
+          'air_strat_bomber',
         ];
 
-  let bestUnit: UnitId = 'inf_mg';
+  const candidatePool = rawPool.filter(
+    (id) => (UNIT_SPECS[id].requiredEconLevel ?? 0) <= econLvl
+  );
+  if (candidatePool.length === 0) candidatePool.push('inf_specops');
+
+  let bestUnit: UnitId = candidatePool[0];
   let bestScore = -Infinity;
 
   for (const id of candidatePool) {
     const spec = UNIT_SPECS[id];
-    // Medium doesn't save for units above current gold + 12
-    if (diff === 'medium' && spec.cost > bot.economy.gold + 10) continue;
+    // Medium doesn't save for units far above current gold
+    if (diff === 'medium' && spec.cost > bot.economy.gold + 14) continue;
 
     let score = 0;
     const dps = spec.damage / Math.max(0.25, spec.reloadTime);
     const mat = DAMAGE_MATRIX[spec.damageType];
 
-    // Expected combat value vs primary rival's real armor distribution (sqrt HP avoids over-valuing one slow tank)
+    // Expected combat value vs primary rival's real armor distribution
     const weightedMult =
       mat.infantry * (0.28 + infShare * 0.85) +
       mat.light * (0.22 + lightShare * 0.85) +
       mat.heavy * (0.22 + heavyShare * 1.05) +
-      mat.air * (airShare * 1.15);
+      mat.fortification * (primaryRival.bunkersAndTrenches * 0.25) +
+      (spec.targetDomain === 'air' || spec.targetDomain === 'both' ? airShare * 1.05 : 0);
 
     score += (dps * weightedMult * Math.sqrt(spec.maxHp / 100) * 1.6) / Math.max(10, spec.cost);
 
-    // Diminishing returns so Hard/Extreme build true combined-arms armies instead of cloning 1 unit
+    // Diminishing returns so Hard/Extreme build true combined-arms armies
     const existingCount = myCounts[id] ?? 0;
     score -= existingCount * (diff === 'extreme' ? 3.4 : 2.5);
+
+    // Never sit empty-handed saving for ultra-expensive tier-5/6 units before fielding initial core units
+    if (myUnits.length < 2 && spec.cost > bot.economy.gold + 40) {
+      score -= 22;
+    }
 
     // Explicit Hard-Counter Adjustments
     if (totalEnemyAir >= 35 && myAaCount < Math.ceil(totalEnemyAir / 42)) {
       if (spec.damageType === 'aa') {
-        score += id === 'air_fighter' ? 18 : id === 'veh_aa_truck' ? 16 : 13;
+        score +=
+          id === 'air_interceptor'
+            ? 19
+            : id === 'air_fighter'
+              ? 18
+              : id === 'veh_sam'
+                ? 17
+                : 13;
       }
     } else if (spec.targetDomain === 'air') {
-      // Pure AA units (inf_aa, air_fighter) are weak investments when no one builds air
       score -= 14;
     }
 
     if (totalEnemyHeavy >= 50 || primaryRival.heavyValue >= 45) {
       if (spec.damageType === 'ap') {
-        score += id === 'veh_heavy_tank' ? 11 : id === 'air_at_heli' ? 12 : id === 'veh_medium_tank' ? 10 : 8;
+        score +=
+          id === 'veh_heavy_tank'
+            ? 11
+            : id === 'air_attack_heli' || id === 'air_attacker' || id === 'inf_atgm'
+              ? 12
+              : id === 'veh_light_tank' || id === 'veh_ifv'
+                ? 9
+                : 8;
       }
       if (spec.damageType === 'kinetic') score -= 4;
     }
 
     if (totalEnemyInfantry >= 40) {
-      if (spec.damageType === 'thermal' || spec.damageType === 'explosive' || id === 'inf_mg' || id === 'inf_sniper') {
+      if (
+        spec.damageType === 'thermal' ||
+        spec.damageType === 'explosive' ||
+        id === 'inf_mg' ||
+        id === 'inf_sniper' ||
+        id === 'veh_mortar' ||
+        id === 'air_gunship'
+      ) {
         score += 7;
       }
     }
 
     if (totalEnemyBunkers >= 2 || primaryRival.bunkersAndTrenches >= 2) {
-      if (id === 'veh_siege_tank') score += mySiegeCount < 2 ? 19 : 7;
-      if (id === 'air_bomber') score += rivalAaThreat < 55 ? 16 : 2;
-      if (id === 'inf_sapper') score += 8;
+      if (isArtilleryUnitId(id)) score += mySiegeCount < 2 ? 18 : 6;
+      if (id === 'air_bomber' || id === 'air_strat_bomber') {
+        score += rivalAaThreat < 55 ? 16 : 3;
+      }
+      if (id === 'inf_flamer' || id === 'inf_saboteur') score += 9;
     }
 
     // Combined-Arms Army Synergy (Hard & Extreme)
     if (diff === 'hard' || diff === 'extreme') {
-      // Support tanks with 1-2 sappers
-      if (id === 'inf_sapper') {
+      if (id === 'inf_engineer') {
         if (myVehicleCount >= 2 && mySapperCount < (diff === 'extreme' ? 2 : 1)) {
-          score += 12;
+          score += 11;
         } else if (mySapperCount >= 1) {
           score -= 10;
         }
       }
-      // Core frontline armor anchor (medium/heavy tanks) when economy supports it
+      if (id === 'inf_medic') {
+        if (myUnits.length >= 4 && myMedicCount < 1) score += 9;
+        else if (myMedicCount >= 1) score -= 9;
+      }
+      if (spec.isSignaler) {
+        if ((mySiegeCount >= 1 || myHq.hqFinal === 'barrage_salvo' || econLvl >= 4) && mySignalerCount < 2) {
+          score += id === 'air_awacs' ? 12 : 10;
+        } else if (mySignalerCount >= 2) {
+          score -= 12;
+        }
+      }
+      if (id === 'air_ew') {
+        if (rivalAaThreat >= 30 && (myCounts.air_ew ?? 0) === 0) score += 11;
+        else score -= 10;
+      }
+      if (id === 'air_gunship' && rivalAaThreat < 65 && (myCounts.air_gunship ?? 0) === 0) {
+        score += 10;
+      }
+      if (id === 'air_strat_bomber' && (myCounts.air_strat_bomber ?? 0) === 0 && econLvl >= 5) {
+        score += 11;
+      }
       if (
-        (id === 'veh_heavy_tank' || id === 'veh_medium_tank') &&
-        bot.economy.econLevel >= 1 &&
+        (id === 'veh_heavy_tank' || id === 'veh_light_tank' || id === 'veh_ifv') &&
+        econLvl >= 2 &&
         myHeavyCount < 3
       ) {
-        score += id === 'veh_heavy_tank' && bot.economy.econLevel >= 2 ? 10 : 8;
+        score += id === 'veh_heavy_tank' && econLvl >= 4 ? 11 : 8;
       }
-      // Artillery / fire support once frontline armor exists
-      if ((id === 'veh_siege_tank' || id === 'veh_ifv' || id === 'inf_sniper') && myHeavyCount >= 1 && mySiegeCount < 2) {
+      if ((isArtilleryUnitId(id) || id === 'inf_sniper') && myHeavyCount >= 1 && mySiegeCount < 2) {
         score += 7;
       }
-      // Punish feeding aircraft directly into heavy AA umbrellas!
-      if (spec.category === 'air' && spec.damageType !== 'aa') {
-        if (rivalAaThreat >= 65) score -= 11;
-        else if (rivalAaThreat <= 20 && bot.economy.econLevel >= 2 && myAirCount < 2) score += 7;
+      if (spec.category === 'air' && spec.damageType !== 'aa' && !spec.isSignaler && id !== 'air_ew') {
+        if (rivalAaThreat >= 65 && id !== 'air_strat_bomber') score -= 11;
+        else if (rivalAaThreat <= 20 && econLvl >= 2 && myAirCount < 3) score += 7;
       }
-      // Limit transports unless doctrine is air/engineer and we already have infantry
-      if (id === 'air_transport_heli') {
-        score += myUnits.length >= 6 && (myCounts.air_transport_heli ?? 0) === 0 && bot.doctrine === 'engineer' ? 4 : -14;
+      if (id === 'air_transport_heli' || id === 'air_dropship') {
+        score +=
+          myUnits.length >= 6 &&
+          (myCounts[id] ?? 0) === 0 &&
+          (bot.doctrine === 'engineer' || bot.doctrine === 'air')
+            ? 5
+            : -14;
       }
     }
 
-    // Mild doctrine identity flavor without overriding smart counters
     if (bot.doctrine === 'armor' && spec.subType === 'tank') score += 2.5;
-    if (bot.doctrine === 'air' && spec.category === 'air') score += 2.5;
-    if (bot.doctrine === 'assault' && (spec.subType === 'apc' || id === 'inf_sniper' || id === 'inf_mg')) score += 2.2;
-    if (bot.doctrine === 'engineer' && (id === 'veh_siege_tank' || id === 'inf_sapper' || id === 'veh_ifv')) score += 2.2;
+    if (bot.doctrine === 'air' && spec.category === 'air') score += 3.0;
+    if (
+      bot.doctrine === 'assault' &&
+      (spec.subType === 'apc' || id === 'inf_sniper' || id === 'inf_mg' || id === 'inf_flamer')
+    ) {
+      score += 2.2;
+    }
+    if (
+      bot.doctrine === 'engineer' &&
+      (isArtilleryUnitId(id) || id === 'inf_engineer' || id === 'veh_command' || id === 'air_awacs')
+    ) {
+      score += 2.2;
+    }
 
-    // Slight variety factor so Extreme doesn't clone 10 identical units when scores tie
     score += Math.random() * (diff === 'extreme' ? 1.4 : 2.6);
 
     if (score > bestScore) {
@@ -1349,57 +1594,103 @@ function pickDesiredBuilding(
   totalEnemyHeavy: number,
   threatsNearHqCount: number
 ): BuildingType | null {
+  const econLvl = bot.economy.econLevel;
+  const isUnlocked = (b: BuildingType) =>
+    (BUILDING_SPECS[b].requiredEconLevel ?? 0) <= econLvl &&
+    canBuildUnderFactionLimit(myBuildings, bot.faction, b).ok;
+
   if (bot.difficulty === 'easy') {
-    return myBuildings.length < 2 ? 'sandbags' : null;
+    return myBuildings.length < 2 ? 'pillbox' : null;
   }
 
-  const aaCount = myBuildings.filter((b) => b.type === 'aa_turret').length;
+  const samCount = myBuildings.filter((b) => b.type === 'sam_turret').length;
   const depotCount = myBuildings.filter((b) => b.type === 'repair_depot').length;
   const bunkerCount = myBuildings.filter((b) => b.type === 'bunker').length;
-  const trenchCount = myBuildings.filter((b) => b.type === 'trench').length;
-  const hedgehogCount = myBuildings.filter((b) => b.type === 'hedgehogs').length;
+  const pillboxCount = myBuildings.filter((b) => b.type === 'pillbox').length;
+  const atCount = myBuildings.filter((b) => b.type === 'at_turret').length;
+  const extractorCount = myBuildings.filter((b) => b.type === 'extractor').length;
+  const relayCount = myBuildings.filter((b) => b.type === 'relay_post').length;
+  const radarCount = myBuildings.filter((b) => b.type === 'radar_station').length;
+  const proCount = myBuildings.filter((b) => b.type === 'pro_station').length;
+  const artPosCount = myBuildings.filter((b) => b.type === 'artillery_pos').length;
 
   const myVehicleCount = myUnits.filter((u) => UNIT_SPECS[u.specId].category === 'vehicle').length;
 
-  // 1. Urgent first AA Turret if enemies field air
-  if (totalEnemyAir >= 35 && aaCount < 1) {
-    return 'aa_turret';
+  // 1. Economic Extractors early/mid when safe and guarded by an initial force
+  const desiredExtractors = bot.difficulty === 'extreme' ? 4 : bot.difficulty === 'hard' ? 3 : 2;
+  if (
+    threatsNearHqCount === 0 &&
+    extractorCount < desiredExtractors &&
+    myUnits.length >= Math.max(2, extractorCount * 2) &&
+    isUnlocked('extractor')
+  ) {
+    return 'extractor';
   }
 
-  // 2. Forward bunker facing the primary rival front
-  if (bunkerCount < 1 && (threatsNearHqCount > 0 || myBuildings.length < 3)) {
+  // 2. AA / SAM defense
+  if (totalEnemyAir >= 32 && samCount < 1 && isUnlocked('sam_turret')) {
+    return 'sam_turret';
+  }
+
+  // 3. Core perimeter bunker & pillbox
+  if (bunkerCount < 1 && isUnlocked('bunker') && (threatsNearHqCount > 0 || myBuildings.length < 3)) {
     return 'bunker';
   }
+  if (pillboxCount < 2 && isUnlocked('pillbox') && threatsNearHqCount > 0) {
+    return 'pillbox';
+  }
 
-  // 3. Repair Depot when fielding armor
+  // 4. Repair depot
   if (
     (bot.difficulty === 'hard' || bot.difficulty === 'extreme') &&
     depotCount < 1 &&
+    isUnlocked('repair_depot') &&
     (myVehicleCount >= 2 || bot.doctrine === 'armor')
   ) {
     return 'repair_depot';
   }
 
-  // 4. Second AA Turret vs heavy air or proactive Extreme mid-game AA
+  // 5. Anti-tank turret against armor pushes
+  if (totalEnemyHeavy >= 50 && atCount < (bot.difficulty === 'extreme' ? 2 : 1) && isUnlocked('at_turret')) {
+    return 'at_turret';
+  }
+
+  // 6. Second SAM battery in late/air threat matches
   if (
     (totalEnemyAir >= 55 || (bot.difficulty === 'extreme' && bot.internalTime > 55)) &&
-    aaCount < (bot.difficulty === 'extreme' ? 2 : 1)
+    samCount < (bot.difficulty === 'extreme' ? 2 : 1) &&
+    isUnlocked('sam_turret')
   ) {
-    return 'aa_turret';
+    return 'sam_turret';
   }
 
-  // 5. Additional bunkers on threatened front
-  if (bunkerCount < (bot.difficulty === 'extreme' ? 3 : 2) && (threatsNearHqCount > 0 || myBuildings.length < 5)) {
+  // 7. Territory relay post, radar, PRO, artillery position
+  if (bot.difficulty !== 'medium' && relayCount < 1 && isUnlocked('relay_post') && econLvl >= 2) {
+    return 'relay_post';
+  }
+  if (bot.difficulty !== 'medium' && radarCount < 1 && isUnlocked('radar_station')) {
+    return 'radar_station';
+  }
+  if (bot.difficulty !== 'medium' && proCount < 1 && isUnlocked('pro_station')) {
+    return 'pro_station';
+  }
+  if (bot.difficulty !== 'medium' && artPosCount < 1 && isUnlocked('artillery_pos')) {
+    return 'artillery_pos';
+  }
+
+  // 8. Strategic Silos (Hard/Extreme)
+  if (bot.difficulty === 'extreme' && isUnlocked('nuke_silo') && myUnits.some((u) => UNIT_SPECS[u.specId].isSignaler)) {
+    return 'nuke_silo';
+  }
+  if ((bot.difficulty === 'hard' || bot.difficulty === 'extreme') && isUnlocked('missile_silo')) {
+    return 'missile_silo';
+  }
+
+  if (bunkerCount < (bot.difficulty === 'extreme' ? 2 : 1) && isUnlocked('bunker')) {
     return 'bunker';
   }
-
-  // 6. Anti-tank hedgehogs when facing heavy armor pushes
-  if (totalEnemyHeavy >= 60 && hedgehogCount < 2) {
-    return 'hedgehogs';
-  }
-
-  if (trenchCount < 2) return 'trench';
-  return 'sandbags';
+  if (pillboxCount < 3 && isUnlocked('pillbox')) return 'pillbox';
+  return null;
 }
 
 function findBestBuildingSpot(
@@ -1407,22 +1698,37 @@ function findBestBuildingSpot(
   myHq: Headquarter,
   targetHq: Headquarter,
   map: MapData,
-  buildings: Building[]
+  buildings: Building[],
+  allHqs: Headquarter[],
+  isHostile: (a: FactionId, b: FactionId) => boolean
 ): Vec2 | null {
   const bSpec = BUILDING_SPECS[bType];
   const baseDir = Math.atan2(targetHq.y - myHq.y, targetHq.x - myHq.x);
 
-  const isBackline = bType === 'repair_depot' || bType === 'aa_turret';
+  const isBackline =
+    bType === 'repair_depot' ||
+    bType === 'radar_station' ||
+    bType === 'artillery_pos' ||
+    bType === 'missile_silo' ||
+    bType === 'nuke_silo' ||
+    bType === 'extractor' ||
+    bType === 'pro_station';
+  const isRelay = bType === 'relay_post';
   const candidateOffsets = isBackline
     ? [0.4, -0.4, 0.9, -0.9, 1.4, -1.4, 0, 2.2, -2.2]
     : [0, 0.35, -0.35, 0.7, -0.7, 1.05, -1.05, 1.4, -1.4];
 
-  const maxBuildableDist = Math.max(95, myHq.territoryRadius - bSpec.radius - 14);
-  const rawFactors = isBackline ? [0.32, 0.42, 0.52] : [0.45, 0.60, 0.76];
+  const effRadius = getHqCombatProfile(myHq).territoryMult * myHq.territoryRadius;
+  const maxBuildableDist = isRelay ? effRadius * 1.35 : Math.max(95, effRadius - bSpec.radius - 14);
+  const rawFactors = isRelay
+    ? [0.85, 1.05, 1.22]
+    : isBackline
+      ? [0.3, 0.42, 0.54]
+      : [0.45, 0.6, 0.76];
   const distRanges = rawFactors.map((f) =>
     Math.min(
       maxBuildableDist,
-      Math.max(myHq.radius + bSpec.radius + 26, Math.round(myHq.territoryRadius * f))
+      Math.max(myHq.radius + bSpec.radius + 26, Math.round(effRadius * f))
     )
   );
 
@@ -1438,7 +1744,10 @@ function findBestBuildingSpot(
         bx,
         by,
         bSpec.radius,
-        (x, y) => isPointOnIsland(map, x, y)
+        (x, y) => isPointOnIsland(map, x, y),
+        allHqs,
+        isHostile,
+        bType
       );
       if (check.ok) {
         return { x: bx, y: by };
@@ -1455,7 +1764,7 @@ export function pickBestCounterTarget(attacker: Unit, candidates: Unit[]): Unit 
 
   for (const target of candidates) {
     const tSpec = UNIT_SPECS[target.specId];
-    if (!canTargetDomain(aSpec.targetDomain, tSpec.armorClass)) continue;
+    if (!canUnitTargetSpec(aSpec, tSpec)) continue;
 
     const matrixMult = DAMAGE_MATRIX[aSpec.damageType][tSpec.armorClass];
     const targetDps = tSpec.damage / Math.max(0.25, tSpec.reloadTime);
@@ -1487,7 +1796,7 @@ function runGarrisonMicro(
   const openForts = myBuildings.filter(
     (b) =>
       b.hp > 0 &&
-      (b.type === 'bunker' || b.type === 'trench') &&
+      b.type === 'bunker' &&
       BUILDING_SPECS[b.type].garrisonCapacity > b.garrisonIds.length
   );
   if (openForts.length === 0) return;
@@ -1503,10 +1812,10 @@ function runGarrisonMicro(
   for (const fort of openForts) {
     if (candidates.length === 0) break;
     if (!underThreat && bot.difficulty === 'medium' && Math.random() > 0.5) continue;
-    // Prefer snipers, MG, AT inside bunkers/trenches for +25% range and -75% cover!
+    // Prefer snipers, MG, AT inside bunkers for +20% range and -65% cover!
     candidates.sort((a, b) => {
       const rank = (id: UnitId) =>
-        id === 'inf_mg' || id === 'inf_sniper' || id === 'inf_at' ? 0 : 1;
+        id === 'inf_mg' || id === 'inf_sniper' || id === 'inf_rpg' || id === 'inf_atgm' ? 0 : 1;
       return rank(a.specId) - rank(b.specId);
     });
     const inf = candidates.shift();
@@ -1528,7 +1837,7 @@ function runBaseDefenseFocusMicro(
   );
   for (const def of defenders) {
     const target = pickBestCounterTarget(def, threatsNearHq);
-    if (canTargetDomain(UNIT_SPECS[def.specId].targetDomain, UNIT_SPECS[target.specId].armorClass)) {
+    if (canUnitTargetSpec(UNIT_SPECS[def.specId], UNIT_SPECS[target.specId])) {
       cb.orderAttackUnit([def], target);
     }
   }
@@ -1550,9 +1859,10 @@ function runRangedKitingMicro(
     // Kiting applies to fragile long-range specialists
     const isKiter =
       u.specId === 'inf_sniper' ||
-      u.specId === 'veh_siege_tank' ||
-      u.specId === 'inf_at' ||
-      u.specId === 'air_at_heli';
+      u.specId === 'veh_spg' ||
+      u.specId === 'veh_mlrs' ||
+      u.specId === 'inf_atgm' ||
+      u.specId === 'air_attack_heli';
     if (!isKiter) continue;
     if (u.reloadTimer <= 0.25) continue; // Only reposition between shots!
 
@@ -1569,8 +1879,14 @@ function runRangedKitingMicro(
       const awayY = u.y - nearestThreat.y;
       const len = Math.hypot(awayX, awayY) || 1;
       const stepDist = bot.difficulty === 'extreme' ? 75 : 55;
-      const rx = u.x + (awayX / len) * stepDist * 0.7 + ((myHq.x - u.x) / Math.max(100, distance(u.x, u.y, myHq.x, myHq.y))) * stepDist * 0.3;
-      const ry = u.y + (awayY / len) * stepDist * 0.7 + ((myHq.y - u.y) / Math.max(100, distance(u.x, u.y, myHq.x, myHq.y))) * stepDist * 0.3;
+      const rx =
+        u.x +
+        (awayX / len) * stepDist * 0.7 +
+        ((myHq.x - u.x) / Math.max(100, distance(u.x, u.y, myHq.x, myHq.y))) * stepDist * 0.3;
+      const ry =
+        u.y +
+        (awayY / len) * stepDist * 0.7 +
+        ((myHq.y - u.y) / Math.max(100, distance(u.x, u.y, myHq.x, myHq.y))) * stepDist * 0.3;
       if (spec.category === 'air' || isPointOnIsland(map, rx, ry)) {
         const slots = new Map<string, Vec2>([[u.id, { x: rx, y: ry }]]);
         cb.orderMoveSlots([u], slots);
@@ -1604,7 +1920,7 @@ function runPlateauControlMicro(
   const longRangeIdle = myActiveUnits.filter(
     (u) =>
       u.order === 'idle' &&
-      (u.specId === 'inf_sniper' || u.specId === 'veh_siege_tank') &&
+      (u.specId === 'inf_sniper' || u.specId === 'veh_spg' || u.specId === 'inf_atgm') &&
       distance(u.x, u.y, strategicPlateau.x, strategicPlateau.y) > strategicPlateau.radius * 0.9
   );
   if (longRangeIdle.length > 0) {
@@ -1627,6 +1943,7 @@ function runAirStrikeMicro(
     (u) =>
       UNIT_SPECS[u.specId].category === 'air' &&
       UNIT_SPECS[u.specId].subType !== 'transport_heli' &&
+      UNIT_SPECS[u.specId].subType !== 'dropship' &&
       u.order === 'idle'
   );
   if (idleAir.length === 0) return;
@@ -1635,26 +1952,50 @@ function runAirStrikeMicro(
     p.units.filter((u) => UNIT_SPECS[u.specId].category === 'air')
   );
 
-  // 1. Fighters intercept enemy aircraft anywhere
-  const fighters = idleAir.filter((u) => u.specId === 'air_fighter');
-  if (fighters.length > 0 && allEnemyAir.length > 0) {
-    const priorityAir = allEnemyAir.sort(
-      (a, b) => UNIT_SPECS[b.specId].cost - UNIT_SPECS[a.specId].cost
-    )[0];
-    cb.orderAttackUnit(fighters, priorityAir);
+  // 1. Fighters & Interceptors prioritize enemy air targets (strat bombers/AWACS/gunships first for Interceptors)
+  const interceptors = idleAir.filter(
+    (u) => u.specId === 'air_fighter' || u.specId === 'air_interceptor'
+  );
+  if (interceptors.length > 0 && allEnemyAir.length > 0) {
+    for (const jet of interceptors) {
+      const jetSpec = UNIT_SPECS[jet.specId];
+      const ranked = [...allEnemyAir].sort(
+        (a, b) =>
+          scoreAirTargetForSpec(jetSpec, b) -
+          scoreAirTargetForSpec(jetSpec, a)
+      );
+      if (ranked[0]) {
+        cb.orderAttackUnit([jet], ranked[0]);
+      }
+    }
   }
 
-  // 2. Strike aircraft hunt high-value ground targets or exposed HQ
+  // 2. AWACS & EW support aircraft fly toward the forward edge of primary rival without diving HQ
+  const supportAir = idleAir.filter((u) => u.specId === 'air_awacs' || u.specId === 'air_ew');
+  if (supportAir.length > 0 && primaryRival.units.length > 0) {
+    const anchor = primaryRival.units[0];
+    const dir = Math.atan2(anchor.y - primaryRival.hq.y, anchor.x - primaryRival.hq.x);
+    const orbitPt = {
+      x: anchor.x + Math.cos(dir) * 140,
+      y: anchor.y + Math.sin(dir) * 140,
+    };
+    const slots = new Map<string, Vec2>(supportAir.map((u) => [u.id, orbitPt]));
+    cb.orderMoveSlots(supportAir, slots);
+  }
+
+  // 3. Strike aircraft hunt high-value ground targets or exposed HQ
   const strikers = idleAir.filter(
-    (u) => UNIT_SPECS[u.specId].targetDomain !== 'air'
+    (u) =>
+      UNIT_SPECS[u.specId].targetDomain !== 'air' &&
+      u.specId !== 'air_awacs' &&
+      u.specId !== 'air_ew'
   );
   if (strikers.length >= (bot.difficulty === 'extreme' ? 2 : 1)) {
     const targetHq = primaryRival.hq;
-    // Prefer hitting exposed heavy tanks or siege units away from AA umbrellas
     const highValueGround = primaryRival.units.filter(
       (u) =>
         UNIT_SPECS[u.specId].category !== 'air' &&
-        (UNIT_SPECS[u.specId].armorClass === 'heavy' || u.specId === 'veh_siege_tank')
+        (UNIT_SPECS[u.specId].armorClass === 'heavy' || isArtilleryUnitId(u.specId))
     );
 
     if (highValueGround.length > 0) {
@@ -1662,6 +2003,80 @@ function runAirStrikeMicro(
       cb.orderAttackUnit(strikers, best);
     } else if (primaryRival.aaTurrets <= 1 || strikers.length >= 3) {
       cb.orderAttackMove(strikers, targetHq.x, targetHq.y, targetHq);
+    }
+  }
+}
+
+function runStage1SpecialtyMicro(
+  bot: BotCommander,
+  myActiveUnits: Unit[],
+  myBuildings: Building[],
+  myHq: Headquarter,
+  primaryRival: RivalProfile,
+  threatsNearHq: Unit[],
+  allHqs: Headquarter[],
+  isHostile: (a: FactionId, b: FactionId) => boolean,
+  proxyZones: ProxyZone[],
+  cb: AiCallbacks
+) {
+  void allHqs;
+  // 1. Deploy Proxy zone when Signalers (inf_radio / veh_command / air_awacs) are available
+  if (cb.deployProxy) {
+    const hasArtilleryOrSilo =
+      myHq.hqFinal === 'barrage_salvo' ||
+      myHq.hqFinal === 'barrage_tactical' ||
+      myActiveUnits.some((u) => UNIT_SPECS[u.specId].proxyBoosted) ||
+      myBuildings.some((b) => b.type === 'missile_silo' || b.type === 'nuke_silo' || b.type === 'artillery_pos');
+    if (hasArtilleryOrSilo) {
+      const signalers = myActiveUnits.filter(
+        (u) => UNIT_SPECS[u.specId].isSignaler && (u.proxyCooldown ?? 0) <= 0
+      );
+      const priorityEnemy = threatsNearHq[0] ?? primaryRival.units[0] ?? primaryRival.hq;
+      for (const sig of signalers) {
+        if (priorityEnemy && distance(sig.x, sig.y, priorityEnemy.x, priorityEnemy.y) < 480) {
+          cb.deployProxy(sig, { x: priorityEnemy.x, y: priorityEnemy.y });
+          break;
+        }
+      }
+    }
+  }
+
+  // 2. Howitzer Deploy / Pack management
+  if (cb.toggleHowitzerDeploy) {
+    for (const u of myActiveUnits) {
+      if (u.specId !== 'veh_howitzer') continue;
+      const dEnemy = threatsNearHq[0]
+        ? distance(u.x, u.y, threatsNearHq[0].x, threatsNearHq[0].y)
+        : distance(u.x, u.y, primaryRival.hq.x, primaryRival.hq.y);
+      const state = u.deployState ?? 'packed';
+      if (state === 'packed' && u.order !== 'move' && dEnemy <= UNIT_SPECS.veh_howitzer.range * 1.1) {
+        cb.toggleHowitzerDeploy(u);
+      } else if (state === 'deployed' && u.order === 'move' && dEnemy > UNIT_SPECS.veh_howitzer.range * 1.25) {
+        cb.toggleHowitzerDeploy(u);
+      }
+    }
+  }
+
+  // 3. Missile Silos & Nuke Silos (Stage 2)
+  const strikeTarget = threatsNearHq[0] ?? primaryRival.units[0] ?? primaryRival.hq;
+  if (strikeTarget) {
+    const isFriendly = (a: FactionId, b: FactionId) => !isHostile(a, b);
+    for (const b of myBuildings) {
+      if (b.underConstruction || b.isRuin || b.hp <= 0) continue;
+      if (b.type === 'missile_silo' && cb.fireSiloMissile) {
+        const chk = canSiloFireAt(b, { x: strikeTarget.x, y: strikeTarget.y }, proxyZones, isFriendly, bot.economy.gold);
+        if (chk.ok && cb.fireSiloMissile(b, { x: strikeTarget.x, y: strikeTarget.y })) {
+          bot.economy.gold -= BUILDING_SPECS.missile_silo.launchCost ?? 40;
+          break;
+        }
+      } else if (b.type === 'nuke_silo' && cb.fireNukeSilo) {
+        const nukeTarget = primaryRival.units.length >= 2 ? primaryRival.units[0] : primaryRival.hq;
+        const chk = canSiloFireAt(b, { x: nukeTarget.x, y: nukeTarget.y }, proxyZones, isFriendly, bot.economy.gold);
+        if (chk.ok && cb.fireNukeSilo(b, { x: nukeTarget.x, y: nukeTarget.y })) {
+          bot.economy.gold -= BUILDING_SPECS.nuke_silo.launchCost ?? 120;
+          break;
+        }
+      }
     }
   }
 }
@@ -1731,15 +2146,14 @@ function runTransportMicro(
       trans.passengers.length < spec.transportCapacity &&
       distance(trans.x, trans.y, targetHq.x, targetHq.y) > 420
     ) {
-      const candidateInf = myUnits.find(
-        (u) =>
-          UNIT_SPECS[u.specId].category === 'infantry' &&
-          !UNIT_SPECS[u.specId].canRepair &&
-          u.order === 'idle' &&
-          distance(u.x, u.y, trans.x, trans.y) < 240
-      );
-      if (candidateInf) {
-        cb.orderBoard(candidateInf, trans);
+      const candidatePassenger = myUnits.find((u) => {
+        if (u.id === trans.id || u.order !== 'idle') return false;
+        if (UNIT_SPECS[u.specId].canRepair) return false;
+        if (distance(u.x, u.y, trans.x, trans.y) >= 240) return false;
+        return canUnitBoardTransport(u, trans, myUnits);
+      });
+      if (candidatePassenger) {
+        cb.orderBoard(candidatePassenger, trans);
       }
     }
 
@@ -1796,9 +2210,13 @@ function runPerimeterPatrolMicro(
 ) {
   if (!cb.orderPatrol) return;
 
-  const isGroundAa = (u: Unit) => u.specId === 'veh_aa_truck' || u.specId === 'inf_aa';
+  const isGroundAa = (u: Unit) => u.specId === 'veh_sam' || u.specId === 'inf_manpads';
   const isPatrolCapableAir = (u: Unit) =>
-    u.specId === 'air_fighter' || u.specId === 'air_recon_jet' || u.specId === 'air_light_heli';
+    u.specId === 'air_fighter' ||
+    u.specId === 'air_interceptor' ||
+    u.specId === 'air_awacs' ||
+    u.specId === 'air_ew' ||
+    u.specId === 'air_light_heli';
 
   const desiredAa = bot.difficulty === 'extreme' ? 2 : 1;
   const currentAaPatrol = myActiveUnits.filter((u) => u.order === 'patrol' && isGroundAa(u)).length;
@@ -1835,7 +2253,7 @@ function runPerimeterPatrolMicro(
       .filter((u) => u.order === 'idle' && isPatrolCapableAir(u))
       .sort((a, b) => {
         const rank = (id: UnitId) =>
-          id === 'air_fighter' ? 0 : id === 'air_recon_jet' ? 1 : 2;
+          id === 'air_interceptor' ? 0 : id === 'air_fighter' ? 1 : id === 'air_awacs' ? 2 : 3;
         return rank(a.specId) - rank(b.specId);
       })
       .slice(0, desiredAir - currentAirPatrol);

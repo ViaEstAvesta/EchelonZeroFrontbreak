@@ -65,7 +65,7 @@ function mkBld(
   return {
     hp: 400,
     maxHp: 400,
-    radius: overrides.type === 'bunker' ? 22 : overrides.type === 'aa_turret' ? 19 : 16,
+    radius: overrides.type === 'bunker' ? 22 : overrides.type === 'sam_turret' ? 20 : 16,
     garrisonIds: [],
     reloadTimer: 0,
     turretAngle: 0,
@@ -106,10 +106,10 @@ test('GroundNavigationGrid builds smoothed zigzag-free paths avoiding boulders, 
     prev = pt;
   }
 
-  // Vehicles detour around hedgehogs / trees, while infantry pass through them
+  // Vehicles can traverse trees & rocks (trees add traversal cost, cleared once burned), while boulders remain impassable
   const treeMap = createFlatTestMap(1600, 1200, [
-    { id: 't1', type: 'tree', x: 700, y: 600, radius: 34, rotation: 0, points: [], heightLevel: 0 },
-    { id: 'r1', type: 'rock', x: 700, y: 530, radius: 28, rotation: 0, points: [], heightLevel: 0 },
+    { id: 't1', type: 'tree', x: 700, y: 565, radius: 34, rotation: 0, points: [], heightLevel: 0 },
+    { id: 'r1', type: 'rock', x: 700, y: 495, radius: 28, rotation: 0, points: [], heightLevel: 0 },
   ]);
   const treeGrid = new GroundNavigationGrid(treeMap);
   assert.equal(
@@ -117,10 +117,18 @@ test('GroundNavigationGrid builds smoothed zigzag-free paths avoiding boulders, 
     1,
     'Infantry should march straight through trees & rocks'
   );
-  assert.ok(
-    treeGrid.findPath(500, 565, 900, 565, 'vehicle').length >= 2,
-    'Vehicles must detour around trees & rocks'
+  assert.equal(
+    treeGrid.isWorldWalkable(700, 565, 'vehicle'),
+    true,
+    'Vehicles must be able to drive into/through forests with slowdown'
   );
+  assert.equal(
+    treeGrid.isWorldWalkable(700, 495, 'vehicle'),
+    true,
+    'Vehicles must be able to push past/across rock scatters without hard lock'
+  );
+  const vehForestPath = treeGrid.findPath(500, 565, 900, 565, 'vehicle');
+  assert.ok(vehForestPath.length >= 1, 'Vehicle path across forest area must resolve cleanly');
 
   // Ruined colorless bunker (hp > 0, isRuin: true) still blocks ground paths until destroyed (hp = 0)
   const ruinedBunker = mkBld({
@@ -309,7 +317,7 @@ test('GameEngine renders shrinking waypoint polylines and Ctrl-queued obstacle d
   // Test moving enemy pursuit: enemy car drives away around boulders while tank attacks it
   const enemy = mkUnit({
     id: 'e_car',
-    specId: 'veh_scout_car',
+    specId: 'veh_armored_car',
     faction: 'bot_0',
     x: 780,
     y: 540,
@@ -397,7 +405,7 @@ test('Idle units displaced by passing traffic smoothly return to formation ancho
   // Case 1: Idle rifleman gets bumped by passing friendly heavy tank, then returns to (600, 500)
   const sentry = mkUnit({
     id: 'sentry',
-    specId: 'inf_rifleman',
+    specId: 'inf_specops',
     faction: 'player',
     x: 600,
     y: 500,
@@ -434,7 +442,7 @@ test('Idle units displaced by passing traffic smoothly return to formation ancho
   // Case 2: Another stationary unit permanently occupies (600, 500) -> displaced unit must lock nearby without jittering
   const squatter = mkUnit({
     id: 'squatter',
-    specId: 'veh_medium_tank',
+    specId: 'veh_light_tank',
     faction: 'player',
     x: 600,
     y: 500,

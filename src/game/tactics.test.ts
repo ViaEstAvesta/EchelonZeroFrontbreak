@@ -59,10 +59,10 @@ function setupCleanEngine(): GameEngine {
 }
 
 test('threat alert propagates across numbered squad or nearby unnumbered allied cluster only', () => {
-  const s1 = makeUnit('s1', 'inf_rifleman', 'player', 400, 400, { squadId: 2 });
-  const s2 = makeUnit('s2', 'inf_rifleman', 'player', 900, 400, { squadId: 2 });
-  const outsider = makeUnit('out', 'inf_rifleman', 'player', 430, 400, { squadId: null });
-  const enemy = makeUnit('e1', 'veh_siege_tank', 'bot_0', 1100, 400);
+  const s1 = makeUnit('s1', 'inf_specops', 'player', 400, 400, { squadId: 2 });
+  const s2 = makeUnit('s2', 'inf_specops', 'player', 900, 400, { squadId: 2 });
+  const outsider = makeUnit('out', 'inf_specops', 'player', 430, 400, { squadId: null });
+  const enemy = makeUnit('e1', 'veh_spg', 'bot_0', 1100, 400);
 
   const units = [s1, s2, outsider, enemy];
   const alerted = propagateThreatAlert(s1, units, enemy.id, { x: enemy.x, y: enemy.y }, 'damage', 5);
@@ -73,11 +73,11 @@ test('threat alert propagates across numbered squad or nearby unnumbered allied 
   assert.equal(outsider.alertEntityId ?? null, null, 'Unnumbered bystander should not join numbered squad #2 alert');
 
   // Unnumbered cluster propagation via chained proximity hops
-  const c1 = makeUnit('c1', 'inf_rifleman', 'player', 400, 600, { squadId: null });
-  const c2 = makeUnit('c2', 'inf_rifleman', 'player', 500, 600, { squadId: null });
-  const c3 = makeUnit('c3', 'inf_rifleman', 'player', 600, 600, { squadId: null });
-  const farUnnumbered = makeUnit('far', 'inf_rifleman', 'player', 980, 600, { squadId: null });
-  const diffSquad = makeUnit('sq3', 'inf_rifleman', 'player', 430, 600, { squadId: 3 });
+  const c1 = makeUnit('c1', 'inf_specops', 'player', 400, 600, { squadId: null });
+  const c2 = makeUnit('c2', 'inf_specops', 'player', 500, 600, { squadId: null });
+  const c3 = makeUnit('c3', 'inf_specops', 'player', 600, 600, { squadId: null });
+  const farUnnumbered = makeUnit('far', 'inf_specops', 'player', 980, 600, { squadId: null });
+  const diffSquad = makeUnit('sq3', 'inf_specops', 'player', 430, 600, { squadId: 3 });
 
   const clusterUnits = [c1, c2, c3, farUnnumbered, diffSquad];
   const cluster = collectAlliedAlertCluster(c1, clusterUnits);
@@ -90,7 +90,7 @@ test('defensive stance pushes entire squad forward under out-of-range siege fire
   const cx = engine.map.islandCenter.x;
   const cy = engine.map.islandCenter.y;
 
-  // Squad of 3 light tanks holding defensive stance; enemy siege tank shoots from outside tank range (165)
+  // Squad of 3 light tanks holding defensive stance; enemy SPG shoots from outside tank range (210)
   const t1 = makeUnit('t1', 'veh_light_tank', 'player', cx - 140, cy - 25, { squadId: 1, stance: 'defensive' });
   const t2 = makeUnit('t2', 'veh_light_tank', 'player', cx - 165, cy, { squadId: 1, stance: 'defensive' });
   const t3 = makeUnit('t3', 'veh_light_tank', 'player', cx - 140, cy + 25, { squadId: 1, stance: 'defensive' });
@@ -100,8 +100,8 @@ test('defensive stance pushes entire squad forward under out-of-range siege fire
     [t3.id, { x: t3.x, y: t3.y }],
   ]);
 
-  // Siege tank range = 310, light tank range = 165. Distance = 250 -> siege hits t1 while t1/t2/t3 are out of range.
-  const siege = makeUnit('siege', 'veh_siege_tank', 'bot_0', cx + 110, cy, { stance: 'hold' });
+  // SPG range = 410, light tank range = 210. Distance = 295 -> SPG hits t1 while t1/t2/t3 are out of range.
+  const siege = makeUnit('siege', 'veh_spg', 'bot_0', cx + 155, cy, { stance: 'hold' });
   engine.units.push(t1, t2, t3, siege);
 
   let allAdvancedTogether = false;
@@ -140,7 +140,7 @@ test('aggressive stance pursues distant attacker and hold stance stays stationar
   const cy = aggEngine.map.islandCenter.y;
 
   const chaser = makeUnit('chaser', 'veh_light_tank', 'player', cx - 160, cy, { stance: 'aggressive' });
-  const sniper = makeUnit('sniper', 'veh_siege_tank', 'bot_0', cx + 205, cy, { stance: 'hold' });
+  const sniper = makeUnit('sniper', 'veh_spg', 'bot_0', cx + 245, cy, { stance: 'hold' });
   aggEngine.units.push(chaser, sniper);
 
   for (let i = 0; i < 300; i++) {
@@ -157,7 +157,7 @@ test('aggressive stance pursues distant attacker and hold stance stays stationar
   const startX = hcx - 160;
   const startY = hcy;
   const holder = makeUnit('holder', 'veh_heavy_tank', 'player', startX, startY, { stance: 'hold' });
-  const distantSiege = makeUnit('d_siege', 'veh_siege_tank', 'bot_0', hcx + 120, hcy, { stance: 'hold' });
+  const distantSiege = makeUnit('d_siege', 'veh_spg', 'bot_0', hcx + 120, hcy, { stance: 'hold' });
   holdEngine.units.push(holder, distantSiege);
 
   for (let i = 0; i < 90; i++) {
@@ -169,7 +169,7 @@ test('aggressive stance pursues distant attacker and hold stance stays stationar
   );
 
   // Move an enemy right into weapon range and verify holder shoots without moving
-  const closeEnemy = makeUnit('close', 'veh_scout_car', 'bot_0', startX + 110, startY, { stance: 'hold' });
+  const closeEnemy = makeUnit('close', 'veh_armored_car', 'bot_0', startX + 110, startY, { stance: 'hold' });
   holdEngine.units.push(closeEnemy);
   for (let i = 0; i < 120; i++) {
     holdEngine.update(0.05);
@@ -184,7 +184,7 @@ test('patrol mode supports 2-point auto start, Ctrl up to 48 points, enemy inter
   const cx = engine.map.islandCenter.x;
   const cy = engine.map.islandCenter.y;
 
-  const tank = makeUnit('pat_tank', 'veh_medium_tank', 'player', cx - 180, cy, { stance: 'defensive' });
+  const tank = makeUnit('pat_tank', 'veh_light_tank', 'player', cx - 180, cy, { stance: 'defensive' });
   const jet = makeUnit('pat_jet', 'air_fighter', 'player', cx - 180, cy - 120, { stance: 'defensive' });
   engine.units.push(tank, jet);
   engine.selectedUnitIds = new Set([tank.id]);
@@ -202,7 +202,7 @@ test('patrol mode supports 2-point auto start, Ctrl up to 48 points, enemy inter
   assert.equal(tank.patrolRoute?.length, 2);
 
   // Intercept enemy close to patrol route, kill it, and verify patrol resumes ping-ponging
-  const raider = makeUnit('raider', 'veh_scout_car', 'bot_0', cx, cy + 75, { stance: 'hold' });
+  const raider = makeUnit('raider', 'veh_armored_car', 'bot_0', cx, cy + 75, { stance: 'hold' });
   engine.units.push(raider);
   for (let i = 0; i < 240; i++) {
     engine.update(0.05);
